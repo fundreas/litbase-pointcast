@@ -8,9 +8,9 @@ from pathlib import Path
 from datetime import datetime, timezone
 from typing import Any
 
-from . import archive, db
+from . import archive, db, events
 from .api import KickbaseClient
-from .config import DEFAULT_COMPETITION_NAME, DEFAULT_SNAPSHOT_DIR
+from .config import DEFAULT_COMPETITION_NAME, DEFAULT_EVENTS_DIR, DEFAULT_SNAPSHOT_DIR
 
 log = logging.getLogger(__name__)
 
@@ -212,9 +212,16 @@ def run_fetch(
     snapshot_dir: Path | str | None = DEFAULT_SNAPSHOT_DIR,
     skip_performances: bool = False,
     skip_market_values: bool = False,
+    skip_events: bool = False,
+    events_dir: Path | str | None = DEFAULT_EVENTS_DIR,
+    events_backfill: int | None = events.DEFAULT_BACKFILL,
     player_limit: int | None = None,
 ) -> dict[str, Any]:
-    """Full data-layer refresh. Idempotent: everything is an upsert."""
+    """Full data-layer refresh. Idempotent: everything is an upsert.
+
+    The events step writes `events_dir` (committed files, not the database);
+    `events_dir=None` skips it like `skip_events`.
+    """
     if snapshot_dir is not None:
         archive.load_snapshots(conn, snapshot_dir)
 
@@ -232,6 +239,14 @@ def run_fetch(
         latest_season = db.get_meta(conn, "current_season_id") or "0"
 
     payload = fetch_matchdays(client, conn, latest_season)
+
+    events_result = None
+    if not skip_events and events_dir is not None and str(latest_season) == "0":
+        log.warning("events: no season id known yet, skipping (run without --skip-performances)")
+    elif not skip_events and events_dir is not None:
+        events_result = events.fetch_events(
+            client, str(latest_season), payload, events_dir, max_backfill=events_backfill
+        )
 
     if not skip_market_values:
         fetch_market_values(client, conn, players)
@@ -252,4 +267,5 @@ def run_fetch(
         "current_matchday": payload.get("day"),
         "counts": counts,
         "snapshot": str(snapshot_file) if snapshot_file else None,
+        "events": events_result,
     }

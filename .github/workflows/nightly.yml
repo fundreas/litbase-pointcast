@@ -18,20 +18,26 @@ on:
         required: false
         type: boolean
         default: false
+      events_backfill:
+        description: "Matchdays without an events file to fetch (blank = 6; a whole season is 34, ~45 min)"
+        required: false
+        type: string
 
 concurrency:
   group: nightly
   cancel-in-progress: false
 
 permissions:
-  contents: write   # commit the refreshed history file
+  contents: write   # commit the day's snapshot and the events files
   pages: write
   id-token: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # A full season of events backfill (34 matchdays x ~370 requests at
+    # ~0.2 s) is about 45 minutes on top of the usual run.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
 
@@ -52,7 +58,13 @@ jobs:
         env:
           KICK_EMAIL: ${{ secrets.KICK_EMAIL }}
           KICK_PASS: ${{ secrets.KICK_PASS }}
-        run: uv run kickbase-xp fetch --delay 0.3
+          # Through the environment, not spliced into the script.
+          EVENTS_BACKFILL: ${{ inputs.events_backfill }}
+        # 0.15 s between requests is ~300 a minute, a quarter of Kickbase's
+        # 1,200-per-minute limit; a 429 waits out its Retry-After (60 s).
+        run: |
+          uv run kickbase-xp fetch --delay 0.15 \
+            ${EVENTS_BACKFILL:+--events-backfill "$EVENTS_BACKFILL"}
 
       # Before publishing: its base_url (the project-page root, including the
       # repository path) becomes the server in /v1/openapi.json.
@@ -65,21 +77,22 @@ jobs:
             --base-url "${{ steps.pages.outputs.base_url }}" \
             ${{ inputs.matchday && format('--matchday {0}', inputs.matchday) || '' }}
 
-      - name: Commit today's snapshot
-        # Only the perishable slice is committed: what each player's status
-        # and market value were *today*. The API cannot re-serve that, while
-        # everything else (performances, fixtures, squads) it replays in full
-        # on every call. One ~10 KB file per day, written once and never
-        # rewritten -- see src/kickbase_xp/archive.py.
+      - name: Commit today's snapshot and events
+        # Only what the API cannot cheaply re-serve is committed: what each
+        # player's status and market value were *today* (one ~10 KB file per
+        # day, written once -- see src/kickbase_xp/archive.py), and the
+        # per-matchday events (~110 KB per matchday, rewritten only while
+        # Kickbase may still correct it -- see src/kickbase_xp/events.py).
+        # Performances, fixtures and squads the API replays on every call.
         if: ${{ !inputs.skip_fetch }}
         run: |
-          if [ -z "$(git status --porcelain data/snapshots)" ]; then
-            echo "snapshot unchanged"
+          if [ -z "$(git status --porcelain data/snapshots data/events)" ]; then
+            echo "snapshot and events unchanged"
             exit 0
           fi
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/snapshots
+          git add data/snapshots data/events
           git commit -m "chore: snapshot $(date -u +%Y-%m-%d)"
           # A concurrent run or a push to main while we were training would
           # make this fail; rebase and retry rather than dropping the day.

@@ -19,11 +19,12 @@ from pathlib import Path
 
 import pandas as pd
 
-from . import archive, db, features
+from . import archive, db, events, features
 from .api import KickbaseClient
 from .config import (
     COMPETITION_BUNDESLIGA,
     DEFAULT_DB_PATH,
+    DEFAULT_EVENTS_DIR,
     DEFAULT_OUT_DIR,
     DEFAULT_SNAPSHOT_DIR,
     POSITIONS,
@@ -73,6 +74,9 @@ def cmd_fetch(args: argparse.Namespace) -> int:
             snapshot_dir=args.snapshots,
             skip_performances=args.skip_performances,
             skip_market_values=args.skip_market_values,
+            skip_events=args.skip_events,
+            events_dir=args.events,
+            events_backfill=args.events_backfill,
             player_limit=args.limit,
         )
     finally:
@@ -81,6 +85,14 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         f"season {result['season_id']}, current matchday {result['current_matchday']}\n"
         + "\n".join(f"  {k:<18}{v:>8}" for k, v in result["counts"].items())
     )
+    ev = result.get("events")
+    if ev is not None:
+        print(
+            f"events: fetched {ev['fetched'] or 'none'}, changed {ev['changed'] or 'none'}, "
+            f"final {ev['final'] or 'none'}"
+        )
+        if ev["failed"] is not None:
+            print(f"events: matchday {ev['failed']} failed; it is retried on the next run")
     return 0
 
 
@@ -146,11 +158,14 @@ def cmd_publish(args: argparse.Namespace) -> int:
         season_rankings = build_rankings(conn, run.season_id)
     finally:
         conn.close()
+    # From the committed files, so a `--skip-fetch` run publishes them too.
+    season_events = events.load_season(args.events, str(run.season_id))
     result = publish(
         run,
         Path(args.out),
         feature_rows=run.feature_rows,
         rankings=season_rankings,
+        events=season_events,
         base_url=args.base_url,
     )
     print(
@@ -169,6 +184,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             snapshot_dir=args.snapshots,
             skip_performances=args.skip_performances,
             skip_market_values=args.skip_market_values,
+            skip_events=args.skip_events,
+            events_dir=args.events,
+            events_backfill=args.events_backfill,
         )
     finally:
         conn.close()
@@ -222,6 +240,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="working SQLite cache (rebuilt from the API; not committed)")
     p.add_argument("--snapshots", default=str(DEFAULT_SNAPSHOT_DIR),
                    help="committed daily status/market-value archive")
+    p.add_argument("--events", default=str(DEFAULT_EVENTS_DIR),
+                   help="committed per-matchday points breakdowns")
     sub = p.add_subparsers(dest="command", required=True)
 
     def add_api_args(sp):
@@ -230,6 +250,13 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--competition", default=COMPETITION_BUNDESLIGA)
         sp.add_argument("--skip-performances", action="store_true")
         sp.add_argument("--skip-market-values", action="store_true")
+        sp.add_argument("--skip-events", action="store_true",
+                        help="do not fetch per-player match events")
+        sp.add_argument("--events-backfill", type=int, default=events.DEFAULT_BACKFILL,
+                        metavar="N",
+                        help="matchdays without an events file to fetch this run, oldest "
+                             "first (default %(default)s); ones in their correction window "
+                             "are always re-fetched")
 
     def add_model_args(sp):
         sp.add_argument("--seasons", type=int, default=features.DEFAULT_MAX_SEASONS,

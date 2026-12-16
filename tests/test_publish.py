@@ -6,11 +6,11 @@ import json
 
 import pytest
 
-from kickbase_xp import features
+from kickbase_xp import events, features
 from kickbase_xp.publish import API_VERSION, publish
 from kickbase_xp.train import run_training
 
-from .conftest import NOW, SCHEDULED_MATCHDAY
+from .conftest import NOW, SCHEDULED_MATCHDAY, SEASON, write_events_store
 
 
 @pytest.fixture
@@ -196,3 +196,32 @@ def test_index_advertises_the_lineup_endpoints(published):
     endpoints = _load(out / API_VERSION / "index.json")["endpoints"]
     assert endpoints["lineups"] == f"/{API_VERSION}/lineups/index.json"
     assert endpoints["currentTeamLineup"] == f"/{API_VERSION}/lineups/current/{{teamId}}.json"
+
+
+# ------------------------------------------------------------------- events
+
+
+def test_events_are_published_from_the_committed_store(conn, tmp_path):
+    """What a `--skip-fetch` run does: no client, only the files on disk."""
+    run = run_training(conn, max_seasons=None, auto_select=False, now=NOW)
+    store = write_events_store(tmp_path / "events", SEASON)
+    out = tmp_path / "site"
+    publish(run, out, feature_rows=run.feature_rows, events=events.load_season(store, SEASON))
+
+    root = out / API_VERSION / "events"
+    index = _load(root / "index.json")
+    assert index["latestMatchday"] == 2
+    assert index["endpoints"]["matchday"] == f"/{API_VERSION}/events/matchday/{{matchday}}.json"
+    md1 = _load(root / "matchday" / "1.json")
+    assert md1["final"] is True and md1["count"] == 2
+    assert md1["players"]["101"]["events"] == {"4012": [2, 2], "4288": [1, 90]}
+    assert md1["players"]["102"]["leftAt"] == 70
+
+    endpoints = _load(out / API_VERSION / "index.json")["endpoints"]
+    assert endpoints["events"] == f"/{API_VERSION}/events/index.json"
+    assert "/v1/events/index.json" in (out / "index.html").read_text(encoding="utf-8")
+
+
+def test_no_events_store_publishes_no_events(published):
+    _, out = published
+    assert not (out / API_VERSION / "events").exists()

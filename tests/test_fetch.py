@@ -7,8 +7,10 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from kickbase_xp import db, features
+from kickbase_xp import db, events, features
 from kickbase_xp.fetch import run_fetch
+
+from .conftest import ev, player_center, starter
 
 TABLE = [{"tid": "1", "tn": "Alpha"}, {"tid": "2", "tn": "Beta"}]
 
@@ -54,6 +56,16 @@ MATCHDAYS = {
     ],
 }
 
+# Matchday 1 as /matches/{id}/details and /playercenter serve it. `p9` came
+# on for Beta and has since left the league: he is in no squad today.
+DETAILS = {"m1": {"mst": 2, "t1lp": [{"i": "p1"}], "t2lp": [], "t2nlp": [{"i": "p2"}, {"i": "p9"}]}}
+PLAYER_CENTER = {
+    "p1": starter("p1", 1, "1", [(4012, 1, 10), (4288, 90, 33)]),
+    "p2": player_center("p2", 2, "1", [ev(1, -7), ev(2, -12, ke=13, mt=94)]),
+    "p9": player_center("p9", 2, "1", [ev(1, -7), ev(2, -1, ke=8, mt=80), ev(3, 0, mt=80),
+                                       ev(4, 4012, 1, 85)], points=1),
+}
+
 MARKET_VALUES = {
     "p1": [{"dt": 20700, "mv": 5_000_000.0}, {"dt": 20701, "mv": 5_100_000.0}],
     "p2": [{"dt": 20700, "mv": 2_000_000.0}],
@@ -88,13 +100,25 @@ class FakeClient:
         self.calls.append(f"mv:{player_id}")
         return MARKET_VALUES[player_id]
 
+    def match_details(self, match_id):
+        self.calls.append(f"details:{match_id}")
+        return DETAILS[match_id]
+
+    def player_center(self, player_id, day_number):
+        self.calls.append(f"playercenter:{player_id}:{day_number}")
+        payload = dict(PLAYER_CENTER[player_id])
+        payload["mi"] = "m1"
+        return payload
+
 
 @pytest.fixture
 def fetched(tmp_path):
     conn = db.connect(tmp_path / "f.sqlite")
     client = FakeClient()
-    # An explicit snapshot dir: the default points at the repo's real archive.
-    result = run_fetch(client, conn, snapshot_dir=tmp_path / "snapshots")
+    # Explicit dirs: the defaults point at the repo's real archives.
+    result = run_fetch(
+        client, conn, snapshot_dir=tmp_path / "snapshots", events_dir=tmp_path / "events"
+    )
     yield conn, client, result
     conn.close()
 
@@ -162,14 +186,47 @@ def test_refetching_reaches_a_steady_state(tmp_path):
     carry until tomorrow). From run two on, nothing moves.
     """
     conn = db.connect(tmp_path / "f.sqlite")
-    snaps = tmp_path / "snapshots"
-    first = run_fetch(FakeClient(), conn, snapshot_dir=snaps)
-    second = run_fetch(FakeClient(), conn, snapshot_dir=snaps)
-    third = run_fetch(FakeClient(), conn, snapshot_dir=snaps)
+    dirs = {"snapshot_dir": tmp_path / "snapshots", "events_dir": tmp_path / "events"}
+    first = run_fetch(FakeClient(), conn, **dirs)
+    second = run_fetch(FakeClient(), conn, **dirs)
+    third = run_fetch(FakeClient(), conn, **dirs)
 
     assert second["counts"] == third["counts"]
     extra = second["counts"]["market_values"] - first["counts"]["market_values"]
     assert extra == 2  # one per player, for today
     for table in ("teams", "players", "matches", "performances", "status_snapshots"):
         assert first["counts"][table] == second["counts"][table]
+    conn.close()
+
+
+def test_events_cover_players_who_have_left_the_league(fetched, tmp_path):
+    """`performances` only knows today's squads; the lineups in details do not."""
+    _, client, result = fetched
+    assert result["events"]["fetched"] == [1] and result["events"]["final"] == [1]
+    players = {p.player_id for p in events.load_matchday(tmp_path / "events", "42", 1)}
+    assert players == {"p1", "p9"}  # p2 sat on the bench throughout
+    assert "playercenter:p9:1" in client.calls
+    # matchday 2 is still to be played
+    assert not any(c.startswith("playercenter:") and c.endswith(":2") for c in client.calls)
+
+
+def test_a_final_matchday_is_not_fetched_again(tmp_path):
+    conn = db.connect(tmp_path / "f.sqlite")
+    dirs = {"snapshot_dir": tmp_path / "snapshots", "events_dir": tmp_path / "events"}
+    run_fetch(FakeClient(), conn, **dirs)
+    client = FakeClient()
+    second = run_fetch(client, conn, **dirs)
+    assert second["events"]["fetched"] == []
+    assert not any(c.startswith(("details:", "playercenter:")) for c in client.calls)
+    conn.close()
+
+
+def test_skip_events(tmp_path):
+    conn = db.connect(tmp_path / "f.sqlite")
+    client = FakeClient()
+    result = run_fetch(client, conn, snapshot_dir=tmp_path / "snapshots",
+                       events_dir=tmp_path / "events", skip_events=True)
+    assert result["events"] is None
+    assert not any(c.startswith("details:") for c in client.calls)
+    assert not (tmp_path / "events").exists()
     conn.close()

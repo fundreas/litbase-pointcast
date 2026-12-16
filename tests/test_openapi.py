@@ -10,29 +10,32 @@ import pytest
 from jsonschema import Draft202012Validator
 from openapi_spec_validator import validate
 
+from kickbase_xp import events
 from kickbase_xp.openapi import build_spec
 from kickbase_xp.publish import API_VERSION, publish
 from kickbase_xp.rankings import build_rankings
 from kickbase_xp.train import run_training
 
-from .conftest import NOW, SEASON, seeded_connection
+from .conftest import NOW, SEASON, seeded_connection, write_events_store
 
 
 @pytest.fixture(scope="module")
 def site(tmp_path_factory):
-    """One full publish, rankings included, shared by every test here."""
+    """One full publish, rankings and events included, shared by every test here."""
     tmp = tmp_path_factory.mktemp("openapi")
     conn = seeded_connection(tmp / "test.sqlite")
     run = run_training(conn, max_seasons=None, auto_select=False, now=NOW)
     rankings = build_rankings(conn, SEASON, now=NOW)
     conn.close()
 
+    store = write_events_store(tmp / "events", SEASON)
     out = tmp / "site"
     publish(
         run,
         out,
         feature_rows=run.feature_rows,
         rankings=rankings,
+        events=events.load_season(store, SEASON),
         base_url="https://example.github.io/kickbase-xp/",
     )
     return out
@@ -132,7 +135,7 @@ def test_index_endpoints_match_the_spec(site, spec):
     index = _load(site / API_VERSION / "index.json")
     documented = set(spec["paths"]) | {f"/{API_VERSION}/openapi.json"}
     assert set(index["endpoints"].values()) <= documented
-    for sub in ("rankings", "lineups"):
+    for sub in ("rankings", "lineups", "events"):
         nested = _load(site / API_VERSION / sub / "index.json")
         assert set(nested["endpoints"].values()) <= documented, sub
 
@@ -140,3 +143,12 @@ def test_index_endpoints_match_the_spec(site, spec):
 def test_operation_ids_are_unique(spec):
     ids = [op["operationId"] for item in spec["paths"].values() for op in item.values()]
     assert len(ids) == len(set(ids))
+
+
+def test_the_events_pair_layout_is_what_the_spec_says(site, spec):
+    index = _load(site / API_VERSION / "events" / "index.json")
+    assert index["eventFields"] == spec["components"]["schemas"]["EventsIndex"]["properties"][
+        "eventFields"
+    ]["const"]
+    assert [m["matchday"] for m in index["matchdays"]] == [1, 2]
+    assert [m["final"] for m in index["matchdays"]] == [True, False]

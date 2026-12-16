@@ -27,6 +27,8 @@ Versioned under `/v1/` from the first run, so a later schema change becomes
 | `/v1/lineups/index.json` | teams with an expected lineup for the next matchday |
 | `/v1/lineups/current/{teamId}.json` | one team's expected XI, bench and absentees |
 | `/v1/lineups/{md}/{teamId}.json` | the same, by matchday number |
+| `/v1/events/index.json` | finished matchdays with per-player match events |
+| `/v1/events/matchday/{md}.json` | what every player on the pitch was credited with |
 
 ```json
 {
@@ -150,6 +152,59 @@ maximises summed pStart, with a penalty of 0.10 per player away from the
 usual shape, so it only flexes on clear evidence and does not flap from night
 to night.
 
+### Events
+
+What every player who was on the pitch was credited with on a finished
+matchday: one file per matchday, so a season recap costs one request per
+matchday instead of one per player per matchday.
+
+| Path | Contents |
+|---|---|
+| `/v1/events/index.json` | matchdays with an events file, each with `final` and `players` |
+| `/v1/events/matchday/{md}.json` | every player on the pitch, keyed by player id |
+
+```json
+{
+  "apiVersion": "v1", "seasonId": "42", "matchday": 1, "final": true,
+  "generatedAt": "2026-12-16T22:31:00Z", "eventFields": ["count", "points"],
+  "count": 284,
+  "players": {
+    "237": {
+      "teamId": "2", "matchId": "11914", "points": 145, "minutes": 95,
+      "started": true, "cameOn": false, "leftAt": null,
+      "events": {"4006": [2, 20], "4012": [12, 12], "4240": [18, -18], "4342": [1, 15], ...}
+    }
+  }
+}
+```
+
+One matchday is ~285 players, ~93 KB (~10 KB gzipped as Pages serves it).
+`events` maps each Kickbase event type id (`eti`, the ids of
+`/v4/live/eventtypes`) to `[count, points]`. Ids, not names: the consumer
+already holds the catalogue and classifies on its own, so the two cannot drift.
+Two rules are applied first, the same ones the litbase app applies:
+
+1. **Reversal pairs are dropped.** An entry whose `cei` names another entry,
+   with points that sum to exactly zero, removes both. Each entry is in one
+   pair at most, taken in creation order (`ei`): Kickbase sometimes awards,
+   withdraws and re-awards the same action, and the re-award stays. The
+   points left over always add up to the player's `points`.
+2. **Zero-point entries are not counted.** They are structural (kick-off,
+   started, on the bench, substituted) and only feed `started`, `cameOn` and
+   `leftAt`.
+
+`leftAt` is the minute he was substituted off or sent off (yellow-red or red),
+`null` if he was on at the final whistle. `minutes` is exit minus entry on the
+event clock, which stops at 45 for the first half: first-half stoppage time is
+not in it. So it runs below Kickbase's own figure in the performance feed and
+the rankings, usually by 0–4 minutes, by up to ~10 after a long first-half
+stoppage.
+
+A matchday appears once all its fixtures are finished, and is refreshed every
+night while Kickbase may still correct points. Three days after its last
+kickoff it is fetched one last time and marked `final: true`; it never changes
+after that.
+
 ## How it works
 
 ```
@@ -165,8 +220,16 @@ kickbase-xp features # dump the feature matrix for inspection
 
 Login, then the league table (which doubles as the team list), one team
 profile per club for the player universe, per-player performance history,
-market-value history, and the fixture list. Requests are throttled and
-retried; this is an unofficial API and the pipeline is a guest on it.
+the fixture list, the per-player match events (below) and market-value
+history. Requests are throttled and retried; this is an unofficial API and
+the pipeline is a guest on it.
+
+**Rate limit.** Kickbase sits behind Cloudflare: 1,200 requests in a rolling
+minute, then a `429` with `Retry-After: 60` and a block that lasts the full
+minute (measured 2026-12-16; 15 requests a second sustained was fine). The
+client waits out a `429` for as long as `Retry-After` says (60 s when it says
+nothing), plus a second, so hitting the limit costs a minute, not the run. The
+nightly job runs at `--delay 0.15`, about 300 requests a minute.
 
 Everything lands in `data/history.sqlite`. The performance endpoint replays
 a player's full career on every call, so the first run *is* the backfill.
@@ -191,6 +254,33 @@ once, never rewritten. Git stores each file a single time and a year costs
 about 1.5 MB. As the archive ages it also reaches further back than the API's
 own 365-day window, so the feed's market-value history becomes better than
 what Kickbase exposes.
+
+**Match events — `events.py`.** The points breakdown is the third kind: the
+API can re-serve it, but only one player and one matchday per request, about
+370 requests per matchday. So it is fetched once and committed too:
+
+- *Who:* `/v4/matches/{id}/details` lists both clubs' starters and benches,
+  nine requests per matchday. That includes players who have since left the
+  league, whom `performances` (today's squads only) would miss. Each listed
+  player is then asked for via
+  `/v4/competitions/1/playercenter/{playerId}?dayNumber={md}`, and only those
+  who were on the pitch are kept, about 285 per matchday.
+- *When:* every matchday whose fixtures are all finished (`st == 2`) and that
+  is not final yet. Kickbase revises points for a day or two after the final
+  whistle (`att: 3`), so a matchday is re-fetched on every run until three
+  days after its last kickoff, then marked final and never fetched again.
+- *Storage:* `data/events/{seasonId}/{md}.csv.gz`, the raw entries (not the
+  summaries, so a changed rule can be replayed without Kickbase), one row per
+  entry, ~110 KB per matchday. Written with the same deterministic gzip as
+  the snapshots and only when the content changed, so an unchanged re-fetch
+  commits nothing. `data/events/{seasonId}/index.json` records which
+  matchdays are final. `publish` reads only these files, so a `skip_fetch`
+  run still publishes the events.
+- *Backfill:* the first run finds every played matchday without a file. It
+  fetches at most `--events-backfill` (default 6) of those per run, oldest
+  first, and later runs continue; matchdays in their correction window are
+  always refreshed. One matchday takes about 75 seconds.
+- `--skip-events` leaves the step out.
 
 **Two things the feed does that will bite you if you miss them:**
 
@@ -297,16 +387,20 @@ output). `NaN` never reaches the output; it becomes `null`, because
 ### 6. Automation — `.github/workflows/nightly.yml`
 
 Cron at 22:20 UTC, after the ~22:00 CET market-value update. Tests, fetch,
-train, publish, commit the day's snapshot, deploy to Pages.
-`workflow_dispatch` takes an optional matchday and a `skip_fetch` toggle for
-re-publishing without touching the API.
+train, publish, commit the day's snapshot and any changed events files
+(`data/snapshots`, `data/events`), deploy to Pages.
+`workflow_dispatch` takes an optional matchday, a `skip_fetch` toggle for
+re-publishing without touching the API, and `events_backfill`, the number of
+matchdays without an events file to fetch in that run: `34` backfills a whole
+season in one go, about 45 minutes on top of the usual run (the job's timeout
+is 90 minutes).
 
 ## Setup
 
 ```bash
 uv sync --extra dev
 printf 'KICK_EMAIL=you@example.com\nKICK_PASS=...\n' > .env
-uv run kickbase-xp fetch      # ~4 min for 461 players
+uv run kickbase-xp fetch      # ~4 min for 461 players, plus ~75 s per events matchday
 uv run kickbase-xp predict
 ```
 
@@ -356,6 +450,13 @@ was as reliable as theirs. Details in [docs/validation.md](docs/validation.md).
 - **`lineup_prob`** was a LigaInsider-derived tier, stored but deliberately
   unused. Kickbase stopped serving it on 2026-09-17; the snapshots up to
   2026-09-16 keep it as a one-off benchmark for the lineup tiers.
+- **Events of a player who changed clubs.** `playercenter` answers for the
+  fixture of the player's *current* club on that day number. A player who
+  moved between Bundesliga clubs after a matchday is therefore missing from
+  it if that matchday was first fetched after the move. Only a backfill hits
+  this (in the 2026/27 backfill: one substitute on matchday 1); a re-fetch
+  keeps what an earlier fetch stored.
+- **Events minutes leave out first-half stoppage time** (see [Events](#events)).
 - **Lineups cannot see news.** A late injury, a new signing without history
   or a coach resting players for a European week only shows up once the
   status flag or the market value moves.

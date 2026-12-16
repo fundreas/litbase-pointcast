@@ -14,6 +14,7 @@ from typing import Any
 
 from . import __version__
 from .config import POSITIONS, STATUS_LABELS
+from .events import CORRECTION_WINDOW, EVENT_FIELDS
 from .lineups import FORMATION_SOURCES, FORMATION_WINDOW, TIER_DESCRIPTIONS, TIERS
 from .rankings import TOP_N
 
@@ -305,6 +306,69 @@ def _matchday_status_props() -> dict[str, Any]:
     }
 
 
+FINAL = {
+    **BOOLEAN,
+    "description": "True once the matchday was fetched "
+    f"{CORRECTION_WINDOW.days} days or more after its last kickoff; it never changes "
+    "again. False while Kickbase may still correct the points.",
+}
+EVENT_FIELDS_SCHEMA = {
+    "type": "array",
+    "items": STRING,
+    "const": list(EVENT_FIELDS),
+    "description": "Names of the elements of each `[count, points]` pair in `events`.",
+}
+
+
+def _player_events() -> dict[str, Any]:
+    pair = {
+        "type": "array",
+        "prefixItems": [
+            {**INTEGER, "minimum": 1, "description": "How many such actions."},
+            {**INTEGER, "description": "Points they were worth together."},
+        ],
+        "minItems": 2,
+        "description": "`[count, points]`, see `eventFields`.",
+    }
+    return _obj(
+        {
+            "teamId": _nullable({**STRING, "description": "The club he played for that day."}),
+            "matchId": _nullable(STRING),
+            "points": {**INTEGER, "description": "Kickbase points for the matchday."},
+            "minutes": _nullable(
+                {
+                    **INTEGER,
+                    "minimum": 0,
+                    "description": "On the event clock: when he left (or the final "
+                    "whistle) minus when he came on (0 for a starter). The clock stops at "
+                    "45 for the first half, so first-half stoppage time is not included and "
+                    "this runs a few minutes below Kickbase's own figure.",
+                }
+            ),
+            "started": {**BOOLEAN, "description": "In the starting XI."},
+            "cameOn": {**BOOLEAN, "description": "Came on from the bench."},
+            "leftAt": _nullable(
+                {
+                    **INTEGER,
+                    "minimum": 0,
+                    "description": "Minute he left the pitch, substituted off or sent "
+                    "off. Null when he was on at the final whistle.",
+                }
+            ),
+            "events": {
+                "type": "object",
+                "propertyNames": {"pattern": "^-?[0-9]+$"},
+                "additionalProperties": pair,
+                "description": "Keyed by Kickbase event type id (`eti`, as in "
+                "/v4/live/eventtypes). Scoring actions only: entries worth 0 points are "
+                "structural and left out, and an entry withdrawn by a later one with the "
+                "opposite points is removed together with it.",
+            },
+        },
+        description="One player's matchday, keyed by player id in `players`.",
+    )
+
+
 def _schemas() -> dict[str, Any]:
     prediction = _player_prediction()
     string_map = {"type": "object", "additionalProperties": {"type": "string"}}
@@ -405,6 +469,48 @@ def _schemas() -> dict[str, Any]:
         "SeasonRankingEntry": _ranking_entry(season=True),
         "MatchdayRanking": _ranking_file("matchday", "MatchdayRankingEntry"),
         "SeasonRanking": _ranking_file("season", "SeasonRankingEntry"),
+        "PlayerMatchEvents": _player_events(),
+        "MatchdayEvents": _obj(
+            {
+                "apiVersion": API_VERSION_FIELD,
+                "seasonId": SEASON_ID,
+                "matchday": {**INTEGER, "minimum": 1},
+                "final": FINAL,
+                "generatedAt": TIMESTAMP,
+                "eventFields": EVENT_FIELDS_SCHEMA,
+                "count": {**INTEGER, "minimum": 0, "description": "Players in `players`."},
+                "players": {
+                    "type": "object",
+                    "propertyNames": {"pattern": "^[0-9]+$"},
+                    "additionalProperties": _ref("PlayerMatchEvents"),
+                    "description": "Every player who was on the pitch, keyed by player id.",
+                },
+            },
+            description="Per-player match events of one finished matchday.",
+        ),
+        "EventsIndex": _obj(
+            {
+                "apiVersion": API_VERSION_FIELD,
+                "seasonId": SEASON_ID,
+                "generatedAt": TIMESTAMP,
+                "eventFields": EVENT_FIELDS_SCHEMA,
+                "latestMatchday": _nullable(
+                    {**INTEGER, "description": "Null before the first matchday is finished."}
+                ),
+                "matchdays": {
+                    "type": "array",
+                    "description": "Every matchday with an events file, oldest first.",
+                    "items": _obj(
+                        {
+                            "matchday": {**INTEGER, "minimum": 1},
+                            "final": FINAL,
+                            "players": {**INTEGER, "minimum": 0},
+                        }
+                    ),
+                },
+                "endpoints": string_map,
+            }
+        ),
         "LineupEntry": _lineup_entry(),
         "TeamLineup": _team_lineup(),
         "LineupsIndex": _obj(
@@ -579,6 +685,22 @@ def _paths(v: str) -> dict[str, Any]:
             description="Only the matchday currently being predicted is published.",
             params=[MATCHDAY_PARAM, TEAM_PARAM],
         ),
+        f"/{v}/events/index.json": _get(
+            "getEventsIndex",
+            "Matchdays that have per-player match events",
+            "EventsIndex",
+            "events",
+        ),
+        f"/{v}/events/matchday/{{matchday}}.json": _get(
+            "getMatchdayEvents",
+            "Per-player match events of one finished matchday",
+            "MatchdayEvents",
+            "events",
+            description="Published once every fixture of the matchday is finished, and "
+            f"refreshed nightly until `final` ({CORRECTION_WINDOW.days} days after the last "
+            "kickoff).",
+            params=[MATCHDAY_PARAM],
+        ),
     }
 
 
@@ -621,6 +743,11 @@ def build_spec(api_version: str, *, base_url: str | None = None) -> dict[str, An
                 "name": "lineups",
                 "description": "Expected starting XI, bench and absentees per team, with "
                 "start/play/squad probabilities, tiers and rival links.",
+            },
+            {
+                "name": "events",
+                "description": "What every player on the pitch was credited with, per "
+                "finished matchday: count and points per Kickbase event type.",
             },
         ],
         "paths": _paths(api_version),

@@ -18,6 +18,7 @@ from typing import Any
 import pandas as pd
 
 from .config import POSITIONS
+from .events import EVENT_FIELDS, MatchdayEvents, id_key, summarise
 from .lineups import (
     FORMATION_WINDOW,
     TIERS,
@@ -208,6 +209,68 @@ def publish_rankings(rankings: SeasonRankings, version_dir: Path, generated_at: 
     )
 
 
+def events_entry(pm) -> dict[str, Any]:
+    """One player on one matchday. Keyed by player id in the file, so no id here.
+
+    `events` maps each event type id to `[count, points]` (`EVENT_FIELDS`),
+    scoring entries only, reversal pairs removed.
+    """
+    summary = summarise(pm)
+    return {
+        "teamId": pm.team_id,
+        "matchId": pm.match_id,
+        "points": pm.points if pm.points is not None else 0,
+        "minutes": summary.minutes,
+        "started": summary.started,
+        "cameOn": summary.came_on,
+        "leftAt": summary.left_at,
+        "events": {str(eti): [count, points] for eti, (count, points) in summary.events.items()},
+    }
+
+
+def events_payload(md: MatchdayEvents, generated_at: str) -> dict[str, Any]:
+    players = {}
+    for pm in sorted(md.players, key=lambda p: id_key(p.player_id)):
+        if summarise(pm).on_pitch:
+            players[pm.player_id] = events_entry(pm)
+    return {
+        "apiVersion": API_VERSION,
+        "seasonId": md.season_id,
+        "matchday": md.matchday,
+        "final": md.final,
+        "generatedAt": generated_at,
+        "eventFields": list(EVENT_FIELDS),
+        "count": len(players),
+        "players": players,
+    }
+
+
+def publish_events(
+    season: list[MatchdayEvents], season_id: str, version_dir: Path, generated_at: str
+) -> None:
+    """`/v1/events/` -- per-player match events, one file per matchday."""
+    root = version_dir / "events"
+    listed = []
+    for md in season:
+        payload = events_payload(md, generated_at)
+        _write(root / "matchday" / f"{md.matchday}.json", payload)
+        listed.append({"matchday": md.matchday, "final": md.final, "players": payload["count"]})
+    _write(
+        root / "index.json",
+        {
+            "apiVersion": API_VERSION,
+            "seasonId": str(season_id),
+            "generatedAt": generated_at,
+            "eventFields": list(EVENT_FIELDS),
+            "latestMatchday": listed[-1]["matchday"] if listed else None,
+            "matchdays": listed,
+            "endpoints": {
+                "matchday": f"/{API_VERSION}/events/matchday/{{matchday}}.json",
+            },
+        },
+    )
+
+
 def _player_ref(player_id: Any, names: dict[str, str]) -> dict[str, str] | None:
     if player_id is None or (isinstance(player_id, float) and math.isnan(player_id)):
         return None
@@ -334,6 +397,7 @@ def publish(
     *,
     feature_rows: pd.DataFrame | None = None,
     rankings: SeasonRankings | None = None,
+    events: list[MatchdayEvents] | None = None,
     base_url: str | None = None,
     clean: bool = True,
 ) -> dict[str, Any]:
@@ -405,6 +469,9 @@ def publish(
 
     publish_lineups(lineups_for_run(run), run, version_dir, generated_at)
 
+    if events is not None:
+        publish_events(events, str(run.season_id), version_dir, generated_at)
+
     _write(version_dir / "openapi.json", build_spec(API_VERSION, base_url=base_url))
 
     index_payload = {
@@ -430,6 +497,8 @@ def publish(
             "lineups": f"/{API_VERSION}/lineups/index.json",
             "teamLineup": f"/{API_VERSION}/lineups/{{matchday}}/{{teamId}}.json",
             "currentTeamLineup": f"/{API_VERSION}/lineups/current/{{teamId}}.json",
+            "events": f"/{API_VERSION}/events/index.json",
+            "matchdayEvents": f"/{API_VERSION}/events/matchday/{{matchday}}.json",
         },
         "notes": {
             "pointsScale": "Kickbase points, roughly -100..600 per matchday.",
@@ -446,6 +515,12 @@ def publish(
                 "rival at the same position."
             ),
             "pStart": "P(in the starting XI). pPlay: P(plays at all). pSquad: P(in the matchday squad).",
+            "events": (
+                "Every player who was on the pitch, per finished matchday: points, minutes, "
+                "started/cameOn/leftAt, and per Kickbase event type id (eti) "
+                "[count, points], reversal pairs removed. `final: false` while Kickbase "
+                "may still correct the points."
+            ),
         },
     }
     _write(version_dir / "index.json", index_payload)
@@ -500,6 +575,8 @@ lineup predictors.</p>
 <tr><td><code>/v1/lineups/index.json</code></td><td>teams with an expected lineup for the next matchday</td></tr>
 <tr><td><code>/v1/lineups/current/{{teamId}}.json</code></td><td>one team's expected XI, bench and absentees</td></tr>
 <tr><td><code>/v1/lineups/{{md}}/{{teamId}}.json</code></td><td>the same, by matchday number</td></tr>
+<tr><td><code>/v1/events/index.json</code></td><td>finished matchdays with per-player match events, and which are final</td></tr>
+<tr><td><code>/v1/events/matchday/{{md}}.json</code></td><td>every player on the pitch that matchday: points, minutes, and count and points per event type</td></tr>
 </table>
 <h2>Reading the numbers</h2>
 <pre>xP   = P(plays) × E[points | plays]

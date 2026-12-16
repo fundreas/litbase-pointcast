@@ -9,6 +9,8 @@ from __future__ import annotations
 import logging
 import random
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import requests
@@ -18,6 +20,31 @@ from .config import API_BASE, COMPETITION_BUNDESLIGA, Credentials
 log = logging.getLogger(__name__)
 
 USER_AGENT = "kickbase-xp/0.1 (+https://github.com/fundreas/litbase-pointcast)"
+
+# Kickbase sits behind Cloudflare: 1,200 requests in a rolling minute, then a
+# 429 with `Retry-After: 60` and a block that lasts the full minute (measured
+# 2026-12-16). Retrying sooner only hits the block again, so a 429 waits for
+# as long as the server says, or this long when it says nothing.
+DEFAULT_RETRY_AFTER = 60.0
+MAX_RETRY_AFTER = 300.0
+
+
+def retry_after_seconds(value: str | None, *, now: datetime | None = None) -> float:
+    """Seconds to wait from a `Retry-After` header: delta-seconds or an HTTP date."""
+    if not value:
+        return DEFAULT_RETRY_AFTER
+    value = value.strip()
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return DEFAULT_RETRY_AFTER
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        seconds = (when - (now or datetime.now(timezone.utc))).total_seconds()
+    return min(max(seconds, 0.0), MAX_RETRY_AFTER)
 
 
 class KickbaseError(RuntimeError):
@@ -111,7 +138,14 @@ class KickbaseClient:
                     continue
                 if resp.status_code == 404:
                     return None
-                if resp.status_code == 429 or resp.status_code >= 500:
+                if resp.status_code == 429:
+                    last_error = KickbaseError(f"429 for {path}")
+                    # One second past the stated block, so the retry lands after it.
+                    wait = retry_after_seconds(resp.headers.get("Retry-After")) + 1.0
+                    log.warning("GET %s -> 429 (rate limited), waiting %.0fs", path, wait)
+                    time.sleep(wait)
+                    continue
+                if resp.status_code >= 500:
                     last_error = KickbaseError(f"{resp.status_code} for {path}")
                     backoff = 2**attempt + random.random()
                     log.warning("GET %s -> %s, backing off %.1fs", path, resp.status_code, backoff)
@@ -150,6 +184,24 @@ class KickbaseClient:
             f"/v4/competitions/{self.competition_id}/players/{player_id}/performance"
         ) or {}
         return data.get("it", [])
+
+    def match_details(self, match_id: str) -> dict[str, Any]:
+        """One fixture: both clubs' starters (`t1lp`, `t2lp`) and benches (`t1nlp`, `t2nlp`)."""
+        return self.get(f"/v4/matches/{match_id}/details") or {}
+
+    def player_center(self, player_id: str, day_number: int) -> dict[str, Any]:
+        """One player's points breakdown for one matchday of the running season.
+
+        An unplayed or out-of-range `day_number` is not an error: it answers
+        with the fixture, `mst: 0` and no events.
+        """
+        return (
+            self.get(
+                f"/v4/competitions/{self.competition_id}/playercenter/{player_id}",
+                dayNumber=day_number,
+            )
+            or {}
+        )
 
     def player_market_value(self, player_id: str, timeframe: int = 365) -> list[dict[str, Any]]:
         """Market-value history. `dt` is days since the Unix epoch."""
