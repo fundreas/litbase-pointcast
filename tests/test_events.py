@@ -171,10 +171,10 @@ def test_a_substitute_who_was_subbed_off_again():
 KICKOFF = datetime(2026, 12, 13, 16, 30, tzinfo=timezone.utc)
 
 
-def test_final_three_days_after_the_last_kickoff():
+def test_final_thirty_hours_after_the_last_kickoff():
     assert not is_final(KICKOFF, KICKOFF + timedelta(hours=3))
-    assert not is_final(KICKOFF, KICKOFF + timedelta(days=3) - timedelta(seconds=1))
-    assert is_final(KICKOFF, KICKOFF + timedelta(days=3))
+    assert not is_final(KICKOFF, KICKOFF + timedelta(hours=30) - timedelta(seconds=1))
+    assert is_final(KICKOFF, KICKOFF + timedelta(hours=30))
 
 
 def _md(day, *, st=2, kickoff=KICKOFF):
@@ -327,10 +327,11 @@ def test_fetch_keeps_everyone_on_the_pitch_and_nobody_else(tmp_path):
 
 def test_an_open_matchday_is_refetched_until_final_then_never_again(tmp_path):
     client = FakeClient()
-    night = datetime(2026, 12, 14, 22, 20, tzinfo=timezone.utc)
+    # The night of the last kickoff (16:30), then the next three nights.
+    night = datetime(2026, 12, 13, 22, 20, tzinfo=timezone.utc)
     events.fetch_events(client, SEASON, _payload(), tmp_path, now=night)
 
-    # Next night: a points correction arrives and is picked up.
+    # Next night (29h50m after kickoff, still open): a points correction arrives and is picked up.
     client.extra_points = 5
     r2 = events.fetch_events(client, SEASON, _payload(), tmp_path, now=night + timedelta(days=1))
     assert r2["changed"] == [1] and r2["final"] == []

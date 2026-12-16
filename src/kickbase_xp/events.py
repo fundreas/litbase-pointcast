@@ -52,7 +52,7 @@ from .archive import compress
 log = logging.getLogger(__name__)
 
 # Re-fetch a matchday until this long after its last kickoff, then freeze it.
-CORRECTION_WINDOW = timedelta(days=3)
+CORRECTION_WINDOW = timedelta(hours=30)
 # Matchdays without a file yet that one run fetches, oldest first. Matchdays
 # already in their correction window are re-fetched regardless.
 DEFAULT_BACKFILL = 6

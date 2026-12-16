@@ -306,10 +306,14 @@ def _matchday_status_props() -> dict[str, Any]:
     }
 
 
+def _window_hours() -> int:
+    return int(CORRECTION_WINDOW.total_seconds() // 3600)
+
+
 FINAL = {
     **BOOLEAN,
     "description": "True once the matchday was fetched "
-    f"{CORRECTION_WINDOW.days} days or more after its last kickoff; it never changes "
+    f"{_window_hours()} hours or more after its last kickoff; it never changes "
     "again. False while Kickbase may still correct the points.",
 }
 EVENT_FIELDS_SCHEMA = {
@@ -697,7 +701,7 @@ def _paths(v: str) -> dict[str, Any]:
             "MatchdayEvents",
             "events",
             description="Published once every fixture of the matchday is finished, and "
-            f"refreshed nightly until `final` ({CORRECTION_WINDOW.days} days after the last "
+            f"refreshed nightly until `final` ({_window_hours()} hours after the last "
             "kickoff).",
             params=[MATCHDAY_PARAM],
         ),

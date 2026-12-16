@@ -201,8 +201,8 @@ the rankings, usually by 0–4 minutes, by up to ~10 after a long first-half
 stoppage.
 
 A matchday appears once all its fixtures are finished, and is refreshed every
-night while Kickbase may still correct points. Three days after its last
-kickoff it is fetched one last time and marked `final: true`; it never changes
+night while Kickbase may still correct points. Once 30 hours have passed
+since its last kickoff it is fetched one last time and marked `final: true`; it never changes
 after that.
 
 ## How it works
@@ -267,8 +267,8 @@ API can re-serve it, but only one player and one matchday per request, about
   who were on the pitch are kept, about 285 per matchday.
 - *When:* every matchday whose fixtures are all finished (`st == 2`) and that
   is not final yet. Kickbase revises points for a day or two after the final
-  whistle (`att: 3`), so a matchday is re-fetched on every run until three
-  days after its last kickoff, then marked final and never fetched again.
+  whistle (`att: 3`), so a matchday is re-fetched on every run until 30
+  hours after its last kickoff, then marked final and never fetched again.
 - *Storage:* `data/events/{seasonId}/{md}.csv.gz`, the raw entries (not the
   summaries, so a changed rule can be replayed without Kickbase), one row per
   entry, ~110 KB per matchday. Written with the same deterministic gzip as
