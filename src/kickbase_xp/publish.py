@@ -17,6 +17,7 @@ from typing import Any
 
 import pandas as pd
 
+from . import accuracy
 from .config import POSITIONS
 from .events import EVENT_FIELDS, MatchdayEvents, id_key, summarise
 from .lineups import (
@@ -58,6 +59,26 @@ def _int(value: Any) -> int | None:
     except (TypeError, ValueError):
         return None
     return int(f) if math.isfinite(f) else None
+
+
+def stamp(moment: datetime) -> str:
+    """A UTC instant as published: `2026-10-03T22:24:10Z`."""
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_stamp(value: str | None) -> datetime | None:
+    return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
+
+
+def _json_safe(value: Any) -> Any:
+    """Model metadata with NaN/Inf turned into null, so it survives strict JSON."""
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
 
 
 def _write(path: Path, payload: Any) -> None:
@@ -348,16 +369,14 @@ def _team_lineup_payload(
     }
 
 
-def publish_lineups(
-    lineups: MatchdayLineups, run: PredictionRun, version_dir: Path, generated_at: str
-) -> None:
-    """`/v1/lineups/` -- expected XI, bench and absentees per team."""
-    root = version_dir / "lineups"
+def lineups_bundle(
+    lineups: MatchdayLineups, run: PredictionRun, generated_at: str
+) -> dict[str, Any]:
+    """`/v1/lineups/` as payloads: the index and one file per team."""
+    payloads = []
     teams = []
     for team in lineups.teams:
-        payload = _team_lineup_payload(team, run, generated_at)
-        _write(root / str(run.matchday) / f"{team.team_id}.json", payload)
-        _write(root / "current" / f"{team.team_id}.json", payload)
+        payloads.append(_team_lineup_payload(team, run, generated_at))
         teams.append(
             {
                 "teamId": team.team_id,
@@ -371,28 +390,157 @@ def publish_lineups(
                 "path": f"/{API_VERSION}/lineups/{run.matchday}/{team.team_id}.json",
             }
         )
+    index = {
+        "apiVersion": API_VERSION,
+        "seasonId": str(run.season_id),
+        "matchday": run.matchday,
+        "generatedAt": generated_at,
+        "predictor": run.metadata.get("predictor"),
+        "tiers": list(TIERS),
+        "positions": list(POSITIONS.values()),
+        "formationWindow": FORMATION_WINDOW,
+        "teams": teams,
+        "endpoints": {
+            "team": f"/{API_VERSION}/lineups/{{matchday}}/{{teamId}}.json",
+            "currentTeam": f"/{API_VERSION}/lineups/current/{{teamId}}.json",
+        },
+    }
+    return {"index": index, "teams": payloads}
+
+
+def build_forecast(
+    run: PredictionRun,
+    *,
+    feature_rows: pd.DataFrame | None = None,
+    first_kickoff: datetime | None = None,
+    generated_at: str | None = None,
+    backfilled: bool = False,
+) -> dict[str, Any]:
+    """Everything published for one matchday's forecast, as one JSON document.
+
+    This is what `forecasts.py` stores and what `publish` writes out, so a
+    frozen matchday is served from the file without a model. `frozen` is not
+    in here: it depends on when the site is built, not on the forecast.
+    """
+    generated_at = (
+        generated_at or run.metadata.get("generated_at") or stamp(datetime.now(timezone.utc))
+    )
+    df = run.predictions
+    entries = [player_entry(row, generated_at) for _, row in df.iterrows()]
+    if first_kickoff is None:
+        kickoffs = pd.to_datetime(df["kickoff"], utc=True, errors="coerce").dropna()
+        first_kickoff = kickoffs.min().to_pydatetime() if len(kickoffs) else None
+
+    digests: dict[str, dict[str, Any]] = {}
+    if feature_rows is not None and not feature_rows.empty:
+        for _, frow in feature_rows.iterrows():
+            digests[str(frow["player_id"])] = {
+                k: _num(frow.get(k), 3) for k in FEATURE_DIGEST if k in frow
+            }
+
+    return _json_safe({
+        "seasonId": str(run.season_id),
+        "matchday": int(run.matchday),
+        "generatedAt": generated_at,
+        "firstKickoff": stamp(first_kickoff) if first_kickoff is not None else None,
+        "backfilled": bool(backfilled),
+        "predictor": run.metadata.get("predictor"),
+        "model": _json_safe(run.metadata.get("model")),
+        "topFeatures": _json_safe(run.metadata.get("top_features")),
+        "recentValidation": _json_safe(run.metadata.get("selection")),
+        "players": entries,
+        "features": digests,
+        "lineups": lineups_bundle(lineups_for_run(run), run, generated_at),
+    })
+
+
+def is_frozen(forecast: dict[str, Any], now: datetime) -> bool:
+    """Whether the forecast's matchday has started: its first kickoff has passed."""
+    first = _parse_stamp(forecast.get("firstKickoff"))
+    return first is not None and first <= now
+
+
+def matchday_payload(forecast: dict[str, Any], now: datetime) -> dict[str, Any]:
+    """`/v1/matchday/{md}.json` from a stored forecast."""
+    return {
+        "apiVersion": API_VERSION,
+        "seasonId": forecast["seasonId"],
+        "matchday": forecast["matchday"],
+        "generatedAt": forecast["generatedAt"],
+        "frozen": is_frozen(forecast, now),
+        "firstKickoff": forecast.get("firstKickoff"),
+        "backfilled": bool(forecast.get("backfilled")),
+        "predictor": forecast.get("predictor"),
+        "count": len(forecast["players"]),
+        "players": forecast["players"],
+    }
+
+
+def publish_accuracy(
+    forecasts: dict[int, dict[str, Any]],
+    rankings: SeasonRankings,
+    events: list[MatchdayEvents],
+    version_dir: Path,
+    now: datetime,
+) -> list[int]:
+    """`/v1/accuracy/` -- frozen forecast vs. actual points.
+
+    Only for matchdays whose forecast is frozen and whose events are final,
+    i.e. once Kickbase no longer corrects the points.
+    """
+    root = version_dir / "accuracy"
+    generated_at = stamp(now)
+    final = {md.matchday for md in events if md.final}
+    rows_by_md: dict[int, list[dict[str, Any]]] = {}
+    for md, forecast in sorted(forecasts.items()):
+        if md not in final or md not in rankings.per_matchday or not is_frozen(forecast, now):
+            continue
+        body = accuracy.matchday_accuracy(forecast, rankings.per_matchday[md])
+        rows_by_md[md] = body["players"]
+        _write(
+            root / "matchday" / f"{md}.json",
+            {
+                "apiVersion": API_VERSION,
+                "seasonId": forecast["seasonId"],
+                "matchday": md,
+                "generatedAt": generated_at,
+                "forecastGeneratedAt": forecast["generatedAt"],
+                "firstKickoff": forecast.get("firstKickoff"),
+                "backfilled": bool(forecast.get("backfilled")),
+                "predictor": forecast.get("predictor"),
+                **body,
+            },
+        )
+
+    season = accuracy.season_accuracy(rows_by_md)
     _write(
         root / "index.json",
         {
             "apiVersion": API_VERSION,
-            "seasonId": str(run.season_id),
-            "matchday": run.matchday,
+            "seasonId": rankings.season_id,
             "generatedAt": generated_at,
-            "predictor": run.metadata.get("predictor"),
-            "tiers": list(TIERS),
-            "positions": list(POSITIONS.values()),
-            "formationWindow": FORMATION_WINDOW,
-            "teams": teams,
+            "latestMatchday": max(rows_by_md) if rows_by_md else None,
+            "summary": season["summary"],
+            "matchdays": [
+                {
+                    "matchday": md,
+                    "backfilled": bool(forecasts[md].get("backfilled")),
+                    "firstKickoff": forecasts[md].get("firstKickoff"),
+                    **scopes,
+                }
+                for md, scopes in season["matchdays"].items()
+            ],
+            "players": season["players"],
             "endpoints": {
-                "team": f"/{API_VERSION}/lineups/{{matchday}}/{{teamId}}.json",
-                "currentTeam": f"/{API_VERSION}/lineups/current/{{teamId}}.json",
+                "matchday": f"/{API_VERSION}/accuracy/matchday/{{matchday}}.json",
             },
         },
     )
+    return sorted(rows_by_md)
 
 
 def publish(
-    run: PredictionRun,
+    run: PredictionRun | None,
     out_dir: Path,
     *,
     feature_rows: pd.DataFrame | None = None,
@@ -400,7 +548,23 @@ def publish(
     events: list[MatchdayEvents] | None = None,
     base_url: str | None = None,
     clean: bool = True,
+    forecast: dict[str, Any] | None = None,
+    history: list[dict[str, Any]] | None = None,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
+    """Write the whole tree.
+
+    `forecast` is the current matchday's (`build_forecast`, possibly loaded
+    from the store); without it one is built from `run`. `history` is every
+    other stored forecast of the season, published alongside. `now` is when
+    the run began: it stamps what is rebuilt on every run (rankings, events,
+    accuracy, the index) and decides `frozen`. A forecast keeps its own
+    `generatedAt`.
+    """
+    if forecast is None:
+        if run is None:
+            raise ValueError("publish needs a run or a forecast")
+        forecast = build_forecast(run, feature_rows=feature_rows)
     out_dir = Path(out_dir)
     version_dir = out_dir / API_VERSION
     if clean and version_dir.exists():
@@ -409,30 +573,24 @@ def publish(
     # GitHub Pages must serve the tree verbatim, no Jekyll processing.
     (out_dir / ".nojekyll").write_text("", encoding="utf-8")
 
-    generated_at = run.metadata.get("generated_at") or datetime.now(timezone.utc).strftime(
-        "%Y-%m-%dT%H:%M:%SZ"
-    )
-    df = run.predictions
-    entries = [player_entry(row, generated_at) for _, row in df.iterrows()]
+    now = now or _parse_stamp(forecast["generatedAt"])
+    generated_at = stamp(now)
+    season_id = forecast["seasonId"]
+    matchday = forecast["matchday"]
+    entries = forecast["players"]
 
-    matchday_payload = {
-        "apiVersion": API_VERSION,
-        "seasonId": str(run.season_id),
-        "matchday": run.matchday,
-        "generatedAt": generated_at,
-        "predictor": run.metadata.get("predictor"),
-        "count": len(entries),
-        "players": entries,
+    stored = {
+        int(f["matchday"]): f for f in (history or []) if str(f["seasonId"]) == str(season_id)
     }
-    _write(version_dir / "matchday" / f"{run.matchday}.json", matchday_payload)
-    _write(version_dir / "matchday" / "current.json", matchday_payload)
-
-    feature_lookup: dict[str, dict[str, Any]] = {}
-    if feature_rows is not None and not feature_rows.empty:
-        for _, frow in feature_rows.iterrows():
-            feature_lookup[str(frow["player_id"])] = {
-                k: _num(frow.get(k), 3) for k in FEATURE_DIGEST if k in frow
-            }
+    stored[matchday] = forecast
+    for md, fc in sorted(stored.items()):
+        _write(version_dir / "matchday" / f"{md}.json", matchday_payload(fc, now))
+        for team in fc["lineups"]["teams"]:
+            _write(version_dir / "lineups" / str(md) / f"{team['teamId']}.json", team)
+    _write(version_dir / "matchday" / "current.json", matchday_payload(forecast, now))
+    for team in forecast["lineups"]["teams"]:
+        _write(version_dir / "lineups" / "current" / f"{team['teamId']}.json", team)
+    _write(version_dir / "lineups" / "index.json", forecast["lineups"]["index"])
 
     for entry in entries:
         pid = entry["playerId"]
@@ -441,7 +599,7 @@ def publish(
             {
                 "apiVersion": API_VERSION,
                 **entry,
-                "features": feature_lookup.get(pid, {}),
+                "features": forecast["features"].get(pid, {}),
             },
         )
 
@@ -449,8 +607,8 @@ def publish(
         version_dir / "players" / "index.json",
         {
             "apiVersion": API_VERSION,
-            "generatedAt": generated_at,
-            "matchday": run.matchday,
+            "generatedAt": forecast["generatedAt"],
+            "matchday": matchday,
             "players": [
                 {
                     "playerId": e["playerId"],
@@ -467,23 +625,36 @@ def publish(
     if rankings is not None:
         publish_rankings(rankings, version_dir, generated_at)
 
-    publish_lineups(lineups_for_run(run), run, version_dir, generated_at)
-
     if events is not None:
-        publish_events(events, str(run.season_id), version_dir, generated_at)
+        publish_events(events, str(season_id), version_dir, generated_at)
+
+    if rankings is not None and events is not None:
+        publish_accuracy(stored, rankings, events, version_dir, now)
 
     _write(version_dir / "openapi.json", build_spec(API_VERSION, base_url=base_url))
 
     index_payload = {
         "apiVersion": API_VERSION,
-        "seasonId": str(run.season_id),
-        "matchday": run.matchday,
+        "seasonId": season_id,
+        "matchday": matchday,
         "generatedAt": generated_at,
+        "forecastGeneratedAt": forecast["generatedAt"],
+        "frozen": is_frozen(forecast, now),
         "playerCount": len(entries),
-        "predictor": run.metadata.get("predictor"),
-        "model": run.metadata.get("model"),
-        "topFeatures": run.metadata.get("top_features"),
-        "recentValidation": run.metadata.get("selection"),
+        "predictor": forecast.get("predictor"),
+        "model": forecast.get("model"),
+        "topFeatures": forecast.get("topFeatures"),
+        "recentValidation": forecast.get("recentValidation"),
+        "matchdays": [
+            {
+                "matchday": md,
+                "frozen": is_frozen(fc, now),
+                "firstKickoff": fc.get("firstKickoff"),
+                "backfilled": bool(fc.get("backfilled")),
+                "generatedAt": fc["generatedAt"],
+            }
+            for md, fc in sorted(stored.items())
+        ],
         "endpoints": {
             "openapi": f"/{API_VERSION}/openapi.json",
             "index": f"/{API_VERSION}/index.json",
@@ -499,6 +670,8 @@ def publish(
             "currentTeamLineup": f"/{API_VERSION}/lineups/current/{{teamId}}.json",
             "events": f"/{API_VERSION}/events/index.json",
             "matchdayEvents": f"/{API_VERSION}/events/matchday/{{matchday}}.json",
+            "accuracy": f"/{API_VERSION}/accuracy/index.json",
+            "matchdayAccuracy": f"/{API_VERSION}/accuracy/matchday/{{matchday}}.json",
         },
         "notes": {
             "pointsScale": "Kickbase points, roughly -100..600 per matchday.",
@@ -521,6 +694,19 @@ def publish(
                 "[count, points], reversal pairs removed. `final: false` while Kickbase "
                 "may still correct the points."
             ),
+            "freeze": (
+                "A matchday's forecast is frozen at the first kickoff of any of its "
+                "matches (`firstKickoff`): from then on no figure for it changes, for any "
+                "player. Every stored matchday stays published. `backfilled: true` marks a "
+                "forecast recreated afterwards as of just before kickoff, not one that "
+                "was served at the time."
+            ),
+            "accuracy": (
+                "Frozen forecast vs. actual points, per matchday once its events are "
+                "final and for the season to date: error = actual - xP, mean absolute "
+                "error, bias (mean error) and the share of actuals inside p20..p80, over "
+                "all forecast players and over those who played."
+            ),
         },
     }
     _write(version_dir / "index.json", index_payload)
@@ -529,12 +715,13 @@ def publish(
 
     written = sum(1 for _ in version_dir.rglob("*.json"))
     log.info("published %d JSON files to %s", written, out_dir)
-    return {"files": written, "out_dir": str(out_dir), "matchday": run.matchday}
+    return {"files": written, "out_dir": str(out_dir), "matchday": matchday}
 
 
 def _landing_page(index_payload: dict[str, Any]) -> str:
     md = index_payload["matchday"]
-    generated = index_payload["generatedAt"]
+    generated = index_payload["forecastGeneratedAt"]
+    frozen = " (frozen at first kickoff)" if index_payload["frozen"] else ""
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -555,8 +742,8 @@ def _landing_page(index_payload: dict[str, Any]) -> str:
 </style></head><body>
 <h1>kickbase-xp</h1>
 <p class="sub">Expected Kickbase points for the next Bundesliga matchday.
-Currently matchday <strong>{md}</strong>, generated {generated}.</p>
-<p>Static JSON, rebuilt nightly, versioned under <code>/v1/</code>. Everything is
+Currently matchday <strong>{md}</strong>, forecast of {generated}{frozen}.</p>
+<p>Static JSON, rebuilt several times a day, versioned under <code>/v1/</code>. Everything is
 derived from the Kickbase v4 API alone — no betting odds, xG or external
 lineup predictors.</p>
 <h2>Endpoints</h2>
@@ -566,7 +753,7 @@ lineup predictors.</p>
 <tr><th>Path</th><th>Contents</th></tr>
 <tr><td><code>/v1/index.json</code></td><td>matchday, model metadata, recent validation</td></tr>
 <tr><td><code>/v1/matchday/current.json</code></td><td>all players, sorted by xP</td></tr>
-<tr><td><code>/v1/matchday/{{md}}.json</code></td><td>a specific matchday</td></tr>
+<tr><td><code>/v1/matchday/{{md}}.json</code></td><td>any matchday of the season; frozen at its first kickoff</td></tr>
 <tr><td><code>/v1/players/index.json</code></td><td>compact player list</td></tr>
 <tr><td><code>/v1/players/{{playerId}}.json</code></td><td>one player incl. key features</td></tr>
 <tr><td><code>/v1/rankings/index.json</code></td><td>matchdays with actual-points rankings</td></tr>
@@ -574,9 +761,11 @@ lineup predictors.</p>
 <tr><td><code>/v1/rankings/season/{{md}}.json</code></td><td>top 100 season totals through matchday md</td></tr>
 <tr><td><code>/v1/lineups/index.json</code></td><td>teams with an expected lineup for the next matchday</td></tr>
 <tr><td><code>/v1/lineups/current/{{teamId}}.json</code></td><td>one team's expected XI, bench and absentees</td></tr>
-<tr><td><code>/v1/lineups/{{md}}/{{teamId}}.json</code></td><td>the same, by matchday number</td></tr>
+<tr><td><code>/v1/lineups/{{md}}/{{teamId}}.json</code></td><td>the same, by matchday number, past matchdays included</td></tr>
 <tr><td><code>/v1/events/index.json</code></td><td>finished matchdays with per-player match events, and which are final</td></tr>
 <tr><td><code>/v1/events/matchday/{{md}}.json</code></td><td>every player on the pitch that matchday: points, minutes, and count and points per event type</td></tr>
+<tr><td><code>/v1/accuracy/index.json</code></td><td>season to date: frozen forecast vs. actual points, per matchday and per player</td></tr>
+<tr><td><code>/v1/accuracy/matchday/{{md}}.json</code></td><td>one final matchday: every player's forecast, actual points and error, with summaries by position and team</td></tr>
 </table>
 <h2>Reading the numbers</h2>
 <pre>xP   = P(plays) × E[points | plays]

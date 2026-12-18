@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import numpy as np
@@ -54,6 +54,16 @@ def next_matchday(matrix: pd.DataFrame, season_id: str) -> int:
     if upcoming.empty:
         raise ValueError(f"season {season_id} has no upcoming matchday left")
     return int(upcoming["matchday"].min())
+
+
+def first_kickoffs(matrix: pd.DataFrame, season_id: str) -> dict[int, datetime]:
+    """Earliest kickoff of each matchday of the season.
+
+    This is the instant a matchday's forecast freezes (see `forecasts.py`).
+    """
+    season = matrix[matrix["season_id"].astype(str) == str(season_id)]
+    firsts = season.dropna(subset=["kickoff"]).groupby("matchday")["kickoff"].min()
+    return {int(md): ts.to_pydatetime() for md, ts in firsts.items()}
 
 
 def choose_predictor(
@@ -110,6 +120,34 @@ def _player_meta(conn: sqlite3.Connection) -> pd.DataFrame:
     )
 
 
+# How far back `status_as_of` looks for an archived snapshot.
+STATUS_MAX_AGE = timedelta(days=7)
+
+
+def _archived_status(
+    conn: sqlite3.Connection, before: datetime
+) -> tuple[str | None, pd.DataFrame]:
+    """The last daily snapshot taken on a day *before* `before`'s UTC date.
+
+    Not the same day's: that file is last written by the 22:20 UTC run, which
+    on a Friday is after the matchday's first kickoff.
+    """
+    day = before.astimezone(timezone.utc).date()
+    row = conn.execute(
+        "SELECT MAX(snapshot_date) FROM status_snapshots"
+        " WHERE snapshot_date < ? AND snapshot_date >= ?",
+        (day.isoformat(), (day - STATUS_MAX_AGE).isoformat()),
+    ).fetchone()
+    snapshot_date = row[0] if row else None
+    snap = pd.read_sql_query(
+        "SELECT player_id, status, market_value, lineup_prob FROM status_snapshots"
+        " WHERE snapshot_date = ?",
+        conn,
+        params=(snapshot_date,),
+    )
+    return snapshot_date, snap
+
+
 def run_training(
     conn: sqlite3.Connection,
     *,
@@ -120,11 +158,21 @@ def run_training(
     selection_folds: int = 3,
     force_predictor: str | None = None,
     now: datetime | None = None,
+    matrix: pd.DataFrame | None = None,
+    status_as_of: datetime | None = None,
 ) -> PredictionRun:
+    """Train on everything known at `now` and predict one matchday.
+
+    `matrix`, when given, must have been built with the same `now`.
+    `status_as_of` replaces today's player status and market value with the
+    archived snapshot from before that instant (unknown where none exists):
+    a forecast recreated for a past matchday must not see today's injuries.
+    """
     now = now or datetime.now(timezone.utc)
-    matrix = features.build_matrix(
-        conn, now=now, min_season=min_season, max_seasons=max_seasons
-    )
+    if matrix is None:
+        matrix = features.build_matrix(
+            conn, now=now, min_season=min_season, max_seasons=max_seasons
+        )
     if matrix.empty:
         raise ValueError("feature matrix is empty -- run `kickbase-xp fetch` first")
 
@@ -152,6 +200,12 @@ def run_training(
             predictor = MODEL_NAME
 
     meta_df = _player_meta(conn)
+    snapshot_date = None
+    if status_as_of is not None:
+        snapshot_date, snap = _archived_status(conn, status_as_of)
+        meta_df = meta_df.drop(columns=["status", "market_value", "lineup_prob"]).merge(
+            snap, on="player_id", how="left"
+        )
     status_by_player = meta_df.set_index("player_id")["status"]
     status = target["player_id"].map(status_by_player)
 
@@ -206,6 +260,7 @@ def run_training(
             .to_dict("records")
         ),
         "selection": (selection.to_dict("records") if selection is not None else None),
+        "status_snapshot": snapshot_date,
         "generated_at": now.isoformat(timespec="seconds").replace("+00:00", "Z"),
     }
     return PredictionRun(

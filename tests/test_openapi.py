@@ -10,7 +10,7 @@ import pytest
 from jsonschema import Draft202012Validator
 from openapi_spec_validator import validate
 
-from kickbase_xp import events
+from kickbase_xp import events, forecasts
 from kickbase_xp.openapi import build_spec
 from kickbase_xp.publish import API_VERSION, publish
 from kickbase_xp.rankings import build_rankings
@@ -21,11 +21,17 @@ from .conftest import NOW, SEASON, seeded_connection, write_events_store
 
 @pytest.fixture(scope="module")
 def site(tmp_path_factory):
-    """One full publish, rankings and events included, shared by every test here."""
+    """One full publish, shared by every test here: rankings, events, and the
+    stored forecasts of matchdays 1 and 2, of which 1 has final events and so
+    an accuracy file."""
     tmp = tmp_path_factory.mktemp("openapi")
     conn = seeded_connection(tmp / "test.sqlite")
     run = run_training(conn, max_seasons=None, auto_select=False, now=NOW)
     rankings = build_rankings(conn, SEASON, now=NOW)
+    stored = tmp / "forecasts"
+    for md in (1, 2):
+        forecasts.backfill(conn, stored, now=NOW, matchday=md, max_seasons=None,
+                           auto_select=False)
     conn.close()
 
     store = write_events_store(tmp / "events", SEASON)
@@ -37,6 +43,8 @@ def site(tmp_path_factory):
         rankings=rankings,
         events=events.load_season(store, SEASON),
         base_url="https://example.github.io/kickbase-xp/",
+        history=forecasts.load_season(stored, SEASON),
+        now=NOW,
     )
     return out
 
@@ -135,7 +143,7 @@ def test_index_endpoints_match_the_spec(site, spec):
     index = _load(site / API_VERSION / "index.json")
     documented = set(spec["paths"]) | {f"/{API_VERSION}/openapi.json"}
     assert set(index["endpoints"].values()) <= documented
-    for sub in ("rankings", "lineups", "events"):
+    for sub in ("rankings", "lineups", "events", "accuracy"):
         nested = _load(site / API_VERSION / sub / "index.json")
         assert set(nested["endpoints"].values()) <= documented, sub
 

@@ -3,8 +3,11 @@
     kickbase-xp fetch      # API -> data/history.sqlite
     kickbase-xp predict    # features -> two-stage model -> next matchday
                            # (--team X: that team's expected lineup)
-    kickbase-xp publish    # predictions -> site/v1/*.json
-    kickbase-xp run        # all three, i.e. what the nightly Action does
+    kickbase-xp publish    # predictions -> site/v1/*.json; a matchday that has
+                           # kicked off is served from data/forecasts/, frozen
+    kickbase-xp run        # all three, i.e. what the scheduled Action does
+    kickbase-xp backfill-forecasts  # recreate the stored forecast of started
+                           # matchdays that have none (one-off, re-runnable)
     kickbase-xp validate   # walk-forward MAE report (local, one-time)
     kickbase-xp features   # dump the feature matrix for inspection
 """
@@ -15,16 +18,18 @@ import argparse
 import logging
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
 
-from . import archive, db, events, features
+from . import archive, db, events, features, forecasts
 from .api import KickbaseClient
 from .config import (
     COMPETITION_BUNDESLIGA,
     DEFAULT_DB_PATH,
     DEFAULT_EVENTS_DIR,
+    DEFAULT_FORECASTS_DIR,
     DEFAULT_OUT_DIR,
     DEFAULT_SNAPSHOT_DIR,
     POSITIONS,
@@ -151,31 +156,53 @@ def _print_lineup(run, team: str) -> int:
     return 0
 
 
-def cmd_publish(args: argparse.Namespace) -> int:
-    run = _predict(args)
+def _train_kwargs(args: argparse.Namespace) -> dict:
+    return {
+        "max_seasons": args.seasons,
+        "auto_select": not args.no_auto_select,
+        "force_predictor": args.predictor,
+    }
+
+
+def cmd_publish(args: argparse.Namespace, now: datetime | None = None) -> int:
+    # Read once: this is the instant the freeze rule compares kickoffs with.
+    now = now or datetime.now(timezone.utc)
     conn = _connect(args)
     try:
-        season_rankings = build_rankings(conn, run.season_id)
+        resolved = forecasts.resolve(
+            conn,
+            args.forecasts,
+            now=now,
+            matchday=args.matchday,
+            overwrite_frozen=args.overwrite_frozen,
+            **_train_kwargs(args),
+        )
+        forecast = resolved.forecast
+        season_rankings = build_rankings(conn, forecast["seasonId"])
     finally:
         conn.close()
     # From the committed files, so a `--skip-fetch` run publishes them too.
-    season_events = events.load_season(args.events, str(run.season_id))
+    season_events = events.load_season(args.events, forecast["seasonId"])
     result = publish(
-        run,
+        None,
         Path(args.out),
-        feature_rows=run.feature_rows,
+        forecast=forecast,
+        history=forecasts.load_season(args.forecasts, forecast["seasonId"]),
         rankings=season_rankings,
         events=season_events,
         base_url=args.base_url,
+        now=now,
     )
     print(
         f"matchday {result['matchday']}: {result['files']} files -> {result['out_dir']} "
-        f"(predictor: {run.metadata['predictor']})"
+        f"(predictor: {forecast['predictor']}, forecast {resolved.source}, "
+        f"generated {forecast['generatedAt']})"
     )
     return 0
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    now = datetime.now(timezone.utc)
     conn = db.connect(args.db)
     try:
         run_fetch(
@@ -190,7 +217,26 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
     finally:
         conn.close()
-    return cmd_publish(args)
+    return cmd_publish(args, now)
+
+
+def cmd_backfill_forecasts(args: argparse.Namespace) -> int:
+    conn = _connect(args)
+    try:
+        done = forecasts.backfill(
+            conn,
+            args.forecasts,
+            now=datetime.now(timezone.utc),
+            matchday=args.matchday,
+            overwrite_frozen=args.overwrite_frozen,
+            **_train_kwargs(args),
+        )
+    finally:
+        conn.close()
+    for md, action in done:
+        note = " (a served forecast; --overwrite-frozen replaces it)" if action == "kept" else ""
+        print(f"matchday {md:>2}: {action}{note}")
+    return 0
 
 
 def cmd_validate(args: argparse.Namespace) -> int:
@@ -242,6 +288,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="committed daily status/market-value archive")
     p.add_argument("--events", default=str(DEFAULT_EVENTS_DIR),
                    help="committed per-matchday points breakdowns")
+    p.add_argument("--forecasts", default=str(DEFAULT_FORECASTS_DIR),
+                   help="committed per-matchday forecasts, frozen at first kickoff")
     sub = p.add_subparsers(dest="command", required=True)
 
     def add_api_args(sp):
@@ -268,6 +316,13 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--no-auto-select", action="store_true",
                         help="skip the recent-matchday model-vs-baseline check")
 
+    def add_freeze_args(sp):
+        sp.add_argument("--overwrite-frozen", action="store_true",
+                        help="replace the stored forecast of a matchday that has already "
+                             "kicked off, recreating it as of just before its first kickoff "
+                             "(marked backfilled); without this a frozen forecast is never "
+                             "rewritten")
+
     sp = sub.add_parser("fetch", help="refresh the SQLite history from the Kickbase API")
     add_api_args(sp)
     sp.add_argument("--limit", type=int, default=None, help="only the first N players (debug)")
@@ -283,18 +338,32 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("publish", help="train and write the static JSON API")
     add_model_args(sp)
+    add_freeze_args(sp)
     sp.add_argument("--out", default=str(DEFAULT_OUT_DIR))
     sp.add_argument("--base-url", default=os.environ.get("KICKBASE_XP_BASE_URL"),
                     help="deployed site root, advertised as the OpenAPI server")
     sp.set_defaults(func=cmd_publish)
 
-    sp = sub.add_parser("run", help="fetch + train + publish (the nightly job)")
+    sp = sub.add_parser("run", help="fetch + train + publish (the scheduled job)")
     add_api_args(sp)
     add_model_args(sp)
+    add_freeze_args(sp)
     sp.add_argument("--out", default=str(DEFAULT_OUT_DIR))
     sp.add_argument("--base-url", default=os.environ.get("KICKBASE_XP_BASE_URL"),
                     help="deployed site root, advertised as the OpenAPI server")
     sp.set_defaults(func=cmd_run)
+
+    sp = sub.add_parser(
+        "backfill-forecasts",
+        help="recreate the stored forecast of started matchdays that have none",
+        description="For every matchday of the season that has kicked off and has no "
+                    "stored forecast (or only a backfilled one), run the model as of just "
+                    "before its first kickoff and store the result, marked backfilled. "
+                    "--matchday limits it to one. Re-runnable; not part of the scheduled run.",
+    )
+    add_model_args(sp)
+    add_freeze_args(sp)
+    sp.set_defaults(func=cmd_backfill_forecasts)
 
     sp = sub.add_parser("validate", help="walk-forward MAE against the baselines")
     sp.add_argument("--seasons", type=int, default=features.DEFAULT_MAX_SEASONS)

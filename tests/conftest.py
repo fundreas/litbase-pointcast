@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from kickbase_xp import db, events
-from kickbase_xp.config import DEFAULT_EVENTS_DIR, DEFAULT_SNAPSHOT_DIR
+from kickbase_xp.config import DEFAULT_EVENTS_DIR, DEFAULT_FORECASTS_DIR, DEFAULT_SNAPSHOT_DIR
 
 COMPETITION = "Bundesliga"
 SEASON = "42"
@@ -125,12 +125,12 @@ def _state(root: Path) -> dict[Path, int]:
 def _guard_the_real_archive():
     """Fail any test that writes into the repository's committed archives.
 
-    `data/snapshots/` and `data/events/` are real, committed data. Several
+    `data/snapshots/`, `data/events/` and `data/forecasts/` are real, committed data. Several
     entry points default to them, so a test that forgets to pass
     `snapshot_dir=tmp_path/...` will silently write fake players into them --
     which is exactly how `p1` and `p2` once ended up in a released snapshot.
     """
-    roots = [Path(DEFAULT_SNAPSHOT_DIR), Path(DEFAULT_EVENTS_DIR)]
+    roots = [Path(DEFAULT_SNAPSHOT_DIR), Path(DEFAULT_EVENTS_DIR), Path(DEFAULT_FORECASTS_DIR)]
     before = [_state(r) for r in roots]
     yield
     for root, earlier in zip(roots, before):

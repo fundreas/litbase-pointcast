@@ -64,6 +64,7 @@ def load_season(
     df = pd.read_sql_query(
         """
         SELECT pf.player_id, pf.matchday, pf.match_id, pf.points, pf.minutes, pf.kickoff,
+               pf.perf_status,
                COALESCE(pf.player_team_id, p.team_id) AS team_id,
                p.team_id AS current_team_id,
                p.first_name, p.last_name, p.position
@@ -119,6 +120,7 @@ def matchday_table(df: pd.DataFrame, matchday: int, now: datetime) -> pd.DataFra
             "team_name",
             "points",
             "minutes",
+            "perf_status",
         ]
     ].reset_index(drop=True)
 

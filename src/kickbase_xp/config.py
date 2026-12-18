@@ -15,6 +15,8 @@ DEFAULT_DB_PATH = ROOT / "data" / "history.sqlite"
 DEFAULT_SNAPSHOT_DIR = ROOT / "data" / "snapshots"
 # Committed per-matchday points breakdowns -- see events.py.
 DEFAULT_EVENTS_DIR = ROOT / "data" / "events"
+# Committed forecast per matchday, frozen at its first kickoff -- see forecasts.py.
+DEFAULT_FORECASTS_DIR = ROOT / "data" / "forecasts"
 DEFAULT_OUT_DIR = ROOT / "site"
 
 API_BASE = "https://api.kickbase.com"

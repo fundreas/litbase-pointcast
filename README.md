@@ -1,8 +1,10 @@
 # kickbase-xp
 
 Expected Kickbase points (`xP`) for every Bundesliga player, for the next
-matchday, rebuilt nightly on free GitHub infrastructure and published as
-static JSON on GitHub Pages — a free, open expected-points API for Kickbase.
+matchday, rebuilt four times a day on free GitHub infrastructure and published
+as static JSON on GitHub Pages — a free, open expected-points API for Kickbase.
+Each matchday's forecast is frozen at its first kickoff, kept, and scored
+against the actual points.
 
 Everything is derived from the Kickbase v4 API alone. No betting odds, no xG
 feed, no LigaInsider scrape.
@@ -19,16 +21,18 @@ Versioned under `/v1/` from the first run, so a later schema change becomes
 | Path | Contents |
 |---|---|
 | `/v1/openapi.json` | OpenAPI 3.1 description of everything below |
-| `/v1/index.json` | matchday, model metadata, recent validation |
+| `/v1/index.json` | matchday, model metadata, recent validation, and `matchdays`: every published matchday with its `frozen` state |
 | `/v1/matchday/current.json` | all players, sorted by xP |
-| `/v1/matchday/{md}.json` | one specific matchday |
+| `/v1/matchday/{md}.json` | any matchday of the season; past ones as frozen at their first kickoff |
 | `/v1/players/index.json` | compact player list |
 | `/v1/players/{playerId}.json` | one player, including a feature digest |
 | `/v1/lineups/index.json` | teams with an expected lineup for the next matchday |
 | `/v1/lineups/current/{teamId}.json` | one team's expected XI, bench and absentees |
-| `/v1/lineups/{md}/{teamId}.json` | the same, by matchday number |
+| `/v1/lineups/{md}/{teamId}.json` | the same, by matchday number, past matchdays included |
 | `/v1/events/index.json` | finished matchdays with per-player match events |
 | `/v1/events/matchday/{md}.json` | what every player on the pitch was credited with |
+| `/v1/accuracy/index.json` | season to date: frozen forecast vs. actual points |
+| `/v1/accuracy/matchday/{md}.json` | one final matchday: forecast, actual points and error per player |
 
 ```json
 {
@@ -51,7 +55,7 @@ the tests validate every published file against it, with unknown fields
 rejected, so the two cannot drift apart. The spec itself allows unknown fields,
 because v1 only ever grows by adding fields and a client validating against it
 should not break when that happens. Its first `servers` entry is the deployed
-Pages URL, which the nightly job takes from `actions/configure-pages`. The
+Pages URL, which the scheduled job takes from `actions/configure-pages`. The
 landing page links the spec as `rel="service-desc"` (RFC 8631).
 
 `pStart` is P(in the starting XI), `pPlay` P(plays at all) and `pSquad`
@@ -66,6 +70,106 @@ a safe pick, which is what you actually want when setting a lineup.
 
 Kickbase points run roughly −100…600 per matchday. An xP of 140 is a good
 performance, not a typo.
+
+### Freeze at first kickoff
+
+A matchday is **started** once the earliest kickoff of any of its matches has
+passed. From then on no forecast figure for it is recalculated, for any
+player, including one whose own match is two days away. What stays published
+is the last forecast from a run that began before that kickoff: the numbers a
+manager could actually have set a lineup by.
+
+```json
+{
+  "apiVersion": "v1", "seasonId": "42", "matchday": 14,
+  "generatedAt": "2026-12-18T18:31:07Z",
+  "frozen": true, "firstKickoff": "2026-12-18T19:30:00Z", "backfilled": false,
+  "predictor": "two_stage_lgbm", "count": 475, "players": [...]
+}
+```
+
+- `generatedAt` is when the run that produced the numbers began. It stops
+  moving at the freeze. (`generatedAt` in `/v1/index.json`, the rankings, the
+  events and the accuracy files is when the site was last rebuilt;
+  `/v1/index.json` has the forecast's as `forecastGeneratedAt`.)
+- `frozen` is `firstKickoff <= ` the start of the run that built the site.
+- `backfilled: true` marks a forecast that was not served at the time but
+  recreated afterwards (see [Automation](#6-automation--githubworkflowsforecastyml)).
+- The freeze covers `/v1/matchday/{md}.json`, the lineups under
+  `/v1/lineups/{md}/`, and, while that matchday is the current one,
+  `/v1/lineups/current/`, `/v1/lineups/index.json` and the per-player files.
+- `current.json` keeps pointing at the running matchday until its last match
+  has kicked off, then moves on to the next one.
+- Every stored matchday of the season stays published and is listed in
+  `/v1/index.json`:
+
+```json
+"matchdays": [
+  {"matchday": 13, "frozen": true, "firstKickoff": "2026-12-11T19:30:00Z",
+   "backfilled": true, "generatedAt": "2026-12-18T16:20:11Z"},
+  {"matchday": 14, "frozen": false, "firstKickoff": "2026-12-18T19:30:00Z",
+   "backfilled": false, "generatedAt": "2026-12-18T16:31:07Z"}
+]
+```
+
+The rule in full, with the edge cases, is in
+[docs/forecast-freeze.md](docs/forecast-freeze.md).
+
+### Accuracy
+
+Frozen forecast against actual points. A matchday gets a file once its
+forecast is frozen **and** its events are `final` (30 hours after the last
+kickoff), so the actual points no longer change. They are taken from the same
+table as `/v1/rankings`, so the two agree.
+
+| Path | Contents |
+|---|---|
+| `/v1/accuracy/index.json` | season to date: overall summary, one row per matchday, one row per player |
+| `/v1/accuracy/matchday/{md}.json` | every player of the frozen forecast, with summaries overall, by position and by team |
+
+```json
+{
+  "apiVersion": "v1", "seasonId": "42", "matchday": 13,
+  "generatedAt": "2026-12-18T22:24:10Z",
+  "forecastGeneratedAt": "2026-12-11T18:31:02Z",
+  "firstKickoff": "2026-12-11T19:30:00Z", "backfilled": false,
+  "predictor": "two_stage_lgbm",
+  "summary": {
+    "all":    {"count": 475, "mae": 41.3, "bias": -2.1, "coverage": 0.71},
+    "played": {"count": 281, "mae": 58.9, "bias": 6.4, "coverage": 0.58}
+  },
+  "byPosition": {"GK": {"all": {...}, "played": {...}}, "DEF": ..., "MID": ..., "FWD": ...},
+  "byTeam": {"2": {"all": {...}, "played": {...}}, ...},
+  "count": 475,
+  "players": [
+    {"playerId": "1685", "teamId": "2", "position": "MID",
+     "xP": 230.9, "p20": 103.9, "p50": 221.0, "p80": 274.7,
+     "pStart": 0.94, "pPlay": 0.97,
+     "actual": 187, "played": true, "started": true, "error": -43.9}
+  ]
+}
+```
+
+(The figures above are illustrative.)
+
+- `error = actual − xP`, from the published, rounded `xP`. `mae` is the mean
+  of `|error|`, `bias` the mean of `error`: positive means the forecast was
+  too low.
+- `coverage` is the share of actuals inside `p20..p80`, bounds included, over
+  the rows that have both. It is `null` when none does (the fallback predictor
+  publishes no quantiles). A calibrated band would cover 0.6.
+- `all` is every player in the forecast; one who took no part scored `0`.
+  `played` is restricted to players who were on the pitch.
+- A player who scored but was not in the forecast has no row.
+- `/v1/accuracy/index.json` has the same `summary` pooled over all listed
+  matchdays, `matchdays` (one `{matchday, backfilled, firstKickoff, all,
+  played}` per matchday) and `players` (`{playerId, matchdays, mae, bias}`
+  over every matchday the player had a forecast on, played or not).
+- `backfilled` is carried over from the forecast: such a matchday measures
+  what the model would have said, not what was served.
+
+Per-manager accuracy is not published; a consumer computes it from these
+files and its own league data.
 
 ### Rankings
 
@@ -200,8 +304,8 @@ not in it. So it runs below Kickbase's own figure in the performance feed and
 the rankings, usually by 0–4 minutes, by up to ~10 after a long first-half
 stoppage.
 
-A matchday appears once all its fixtures are finished, and is refreshed every
-night while Kickbase may still correct points. Once 30 hours have passed
+A matchday appears once all its fixtures are finished, and is refreshed on
+every run while Kickbase may still correct points. Once 30 hours have passed
 since its last kickoff it is fetched one last time and marked `final: true`; it never changes
 after that.
 
@@ -210,8 +314,11 @@ after that.
 ```
 kickbase-xp fetch    # Kickbase v4 API  ->  data/history.sqlite
 kickbase-xp predict  # features -> two-stage model -> next matchday (stdout)
-kickbase-xp publish  # ...and write site/v1/*.json
-kickbase-xp run      # fetch + publish, i.e. what the nightly Action does
+kickbase-xp publish  # ...and write site/v1/*.json (a started matchday is
+                     # served frozen from data/forecasts/, not re-forecast)
+kickbase-xp run      # fetch + publish, i.e. what the scheduled Action does
+kickbase-xp backfill-forecasts  # recreate the stored forecast of started
+                     # matchdays that have none (one-off, re-runnable)
 kickbase-xp validate # walk-forward MAE vs. the baselines (local, one-time)
 kickbase-xp features # dump the feature matrix for inspection
 ```
@@ -229,7 +336,7 @@ minute, then a `429` with `Retry-After: 60` and a block that lasts the full
 minute (measured 2026-12-16; 15 requests a second sustained was fine). The
 client waits out a `429` for as long as `Retry-After` says (60 s when it says
 nothing), plus a second, so hitting the limit costs a minute, not the run. The
-nightly job runs at `--delay 0.15`, about 300 requests a minute.
+scheduled job runs at `--delay 0.15`, about 300 requests a minute.
 
 Everything lands in `data/history.sqlite`. The performance endpoint replays
 a player's full career on every call, so the first run *is* the backfill.
@@ -249,9 +356,9 @@ So the history is split by whether the API can re-serve it:
   capped at 365 days. Miss a day and it is gone.
 
 The perishable slice is one row per player per day, so it goes to
-`data/snapshots/YYYY-MM-DD.csv.gz`: **4 KB for all 461 players**, written
-once, never rewritten. Git stores each file a single time and a year costs
-about 1.5 MB. As the archive ages it also reaches further back than the API's
+`data/snapshots/YYYY-MM-DD.csv.gz`: **4 KB for all 461 players**, one file
+per day. Each of the day's runs rewrites it, so the 22:20 UTC one stands, and
+it is never touched after that day. As the archive ages it also reaches further back than the API's
 own 365-day window, so the feed's market-value history becomes better than
 what Kickbase exposes.
 
@@ -372,7 +479,7 @@ against simply repeating the team's last XI. `--historical-status` applies
 the archived status of the day before kickoff, where a snapshot exists.
 
 Plan §6.3 says: if the model cannot beat naive form, ship the heuristic. That
-is not a footnote here — it is wired in. Every nightly run re-checks the model
+is not a footnote here — it is wired in. Every run that trains re-checks the model
 against `form_x_startshare` on the most recent matchdays and demotes itself if
 it loses, recording the choice in `/v1/index.json` as `predictor`. A model
 that degrades mid-season stops shipping instead of quietly shipping worse
@@ -384,16 +491,65 @@ Static JSON to `site/`, deployed to Pages as an artifact (no committed build
 output). `NaN` never reaches the output; it becomes `null`, because
 `NaN` is invalid JSON that many clients reject outright.
 
-### 6. Automation — `.github/workflows/nightly.yml`
+**Forecast store — `forecasts.py`.** The site is rebuilt from scratch on every
+run, so the forecast of each matchday is also committed, as
+`data/forecasts/{seasonId}/{matchday}.json` (~470 KB, ~60 KB gzipped). The file
+holds everything published for that matchday: the player entries, the
+per-player feature digests and the lineups. Every run that begins before the
+matchday's first kickoff overwrites it; no run after that writes it again, and
+the publisher serves the file as it is, without a model. See
+[Freeze at first kickoff](#freeze-at-first-kickoff).
 
-Cron at 22:20 UTC, after the ~22:00 CET market-value update. Tests, fetch,
-train, publish, commit the day's snapshot and any changed events files
-(`data/snapshots`, `data/events`), deploy to Pages.
-`workflow_dispatch` takes an optional matchday, a `skip_fetch` toggle for
-re-publishing without touching the API, and `events_backfill`, the number of
-matchdays without an events file to fetch in that run: `34` backfills a whole
-season in one go, about 45 minutes on top of the usual run (the job's timeout
-is 90 minutes).
+**Accuracy — `accuracy.py`.** Plain arithmetic over a stored forecast and the
+rankings table; see [Accuracy](#accuracy).
+
+### 6. Automation — `.github/workflows/forecast.yml`
+
+Four runs a day:
+
+| When | Why |
+|---|---|
+| 22:20 UTC | after the ~22:00 CET market-value update |
+| 14:30, 17:30, 19:30 Europe/Berlin | about an hour before the usual kickoffs (Sat 15:30, Tue 18:30, Fri 20:30), so the forecast that gets frozen is a fresh one |
+
+GitHub can start a scheduled job late, hence the hour of margin; a run that
+still begins after kickoff changes nothing. Cron is UTC and Berlin switches
+between UTC+1 and UTC+2, so both sets of UTC times are scheduled (12:30,
+15:30, 17:30 and 13:30, 16:30, 18:30) and a `gate` job lets through only the
+set that matches Berlin's UTC offset that day. It decides by which cron line
+fired, not by the clock, so a late start cannot pick the wrong set.
+
+Each run: tests, fetch, train (unless the current matchday has started),
+publish, commit the day's snapshot, any changed events files and the forecast
+(`data/snapshots`, `data/events`, `data/forecasts`), deploy to Pages. While a
+matchday is being played, snapshots, events and rankings are fetched and
+published as usual; only its forecast stands still.
+
+`workflow_dispatch` takes:
+
+- `matchday`: forecast this one instead of the next. For a matchday that has
+  kicked off this republishes its frozen forecast and changes nothing, unless
+- `overwrite_frozen` is set (`--overwrite-frozen` on the CLI): the stored
+  forecast is replaced by one recreated as of just before its first kickoff
+  and marked `backfilled`.
+- `skip_fetch`: re-publish without touching the API. Nothing is committed.
+- `events_backfill`: the number of matchdays without an events file to fetch
+  in that run: `34` backfills a whole season in one go, about 45 minutes on
+  top of the usual run (the job's timeout is 90 minutes).
+- `forecast_backfill`: run `kickbase-xp backfill-forecasts` first.
+
+**Backfilling forecasts.** Matchdays played before the store existed have no
+forecast. `kickbase-xp backfill-forecasts` recreates one for every started
+matchday without a file: the model runs with its clock set one minute before
+that matchday's first kickoff, and with the player status and market value of
+the last daily snapshot from before the kickoff day (the same day's snapshot
+is written at 22:20 UTC, after a Friday kickoff). These files are marked
+`backfilled: true`. The command is never part of a scheduled run, takes about
+a minute per matchday, and can be re-run: it recreates its own files and keeps
+any forecast that was really served, unless `--overwrite-frozen` is given.
+`--matchday N` limits it to one. Two things a backfill cannot restore: status
+before the first snapshot (2026-09-10; players are then `unknown` and treated
+as fit), and players who have since left the league.
 
 ## Setup
 
@@ -445,11 +601,16 @@ was as reliable as theirs. Details in [docs/validation.md](docs/validation.md).
   is what keeps that error contained in the playing-time model rather than
   smeared across the points estimate.
 - **Status has no history.** Only today's flag is available, so it can only be
-  an override. The nightly `status_snapshots` table is accumulating the
+  an override. The daily `status_snapshots` table is accumulating the
   history that would make it a real feature in v2.
 - **`lineup_prob`** was a LigaInsider-derived tier, stored but deliberately
   unused. Kickbase stopped serving it on 2026-09-17; the snapshots up to
   2026-09-16 keep it as a one-off benchmark for the lineup tiers.
+- **A postponed match holds the current matchday.** The current matchday is
+  the lowest one with a match that has not kicked off. A match moved weeks
+  back keeps its matchday current, and since that matchday has started, its
+  forecast stays frozen and the next matchday is not forecast until then
+  (`--matchday` forecasts it by hand).
 - **Events of a player who changed clubs.** `playercenter` answers for the
   fixture of the player's *current* club on that day number. A player who
   moved between Bundesliga clubs after a matchday is therefore missing from

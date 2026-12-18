@@ -373,6 +373,99 @@ def _player_events() -> dict[str, Any]:
     )
 
 
+FIRST_KICKOFF = _nullable(
+    {
+        **TIMESTAMP,
+        "description": "Earliest kickoff of any match of the matchday: the instant its "
+        "forecast freezes.",
+    }
+)
+FROZEN = {
+    **BOOLEAN,
+    "description": "True once `firstKickoff` has passed. From then on no forecast figure "
+    "for the matchday changes, for any player, including those whose own match is days "
+    "away. The frozen forecast is the last one from a run that began before `firstKickoff`.",
+}
+BACKFILLED = {
+    **BOOLEAN,
+    "description": "True when the forecast was not served at the time but recreated "
+    "afterwards, with the model's clock set just before `firstKickoff` and the archived "
+    "player status of the day before.",
+}
+FORECAST_GENERATED_AT = {
+    **TIMESTAMP,
+    "description": "When the run that produced the forecast figures began. For a "
+    "backfilled forecast, when it was recreated.",
+}
+
+
+def _accuracy_summary() -> dict[str, Any]:
+    return _obj(
+        {
+            "count": {**INTEGER, "minimum": 0, "description": "Player-matchdays summarised."},
+            "mae": _nullable(
+                {**NUMBER, "minimum": 0, "description": "Mean absolute error, in points."}
+            ),
+            "bias": _nullable(
+                {
+                    **NUMBER,
+                    "description": "Mean error (actual - xP). Positive: the forecast "
+                    "was too low.",
+                }
+            ),
+            "coverage": _nullable(
+                {
+                    **PROBABILITY,
+                    "description": "Share of actuals inside p20..p80, bounds included, "
+                    "over the rows that have both. Null when none does (fallback predictor).",
+                }
+            ),
+        },
+        description="Null figures mean there was no row to compute them from.",
+    )
+
+
+def _accuracy_scopes(extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    return _obj(
+        {
+            **(extra or {}),
+            "all": {
+                **_ref("AccuracySummary"),
+                "description": "Every forecast player; one who did not play scored 0.",
+            },
+            "played": {
+                **_ref("AccuracySummary"),
+                "description": "Only players who were on the pitch.",
+            },
+        }
+    )
+
+
+def _accuracy_player() -> dict[str, Any]:
+    return _obj(
+        {
+            "playerId": STRING,
+            "teamId": _nullable(STRING),
+            "position": _nullable(POSITION),
+            "xP": _nullable(NUMBER),
+            "p20": _nullable(NUMBER),
+            "p50": _nullable(NUMBER),
+            "p80": _nullable(NUMBER),
+            "pStart": _nullable(PROBABILITY),
+            "pPlay": _nullable(PROBABILITY),
+            "actual": {
+                **INTEGER,
+                "description": "Kickbase points on the matchday, as in "
+                "/rankings/matchday; 0 for a player who took no part.",
+            },
+            "played": {**BOOLEAN, "description": "Was on the pitch."},
+            "started": {**BOOLEAN, "description": "Was in the starting XI."},
+            "error": _nullable({**NUMBER, "description": "actual - xP."}),
+        },
+        description="One forecast player: the frozen figures and what happened.",
+    )
+
+
 def _schemas() -> dict[str, Any]:
     prediction = _player_prediction()
     string_map = {"type": "object", "additionalProperties": {"type": "string"}}
@@ -397,7 +490,10 @@ def _schemas() -> dict[str, Any]:
                 "apiVersion": API_VERSION_FIELD,
                 "seasonId": SEASON_ID,
                 "matchday": INTEGER,
-                "generatedAt": TIMESTAMP,
+                "generatedAt": FORECAST_GENERATED_AT,
+                "frozen": FROZEN,
+                "firstKickoff": FIRST_KICKOFF,
+                "backfilled": BACKFILLED,
                 "predictor": _nullable(STRING),
                 "count": INTEGER,
                 "players": {
@@ -430,8 +526,14 @@ def _schemas() -> dict[str, Any]:
             {
                 "apiVersion": API_VERSION_FIELD,
                 "seasonId": SEASON_ID,
-                "matchday": {**INTEGER, "description": "The matchday being predicted."},
-                "generatedAt": TIMESTAMP,
+                "matchday": {
+                    **INTEGER,
+                    "description": "The current matchday: the lowest one with a match "
+                    "that has not kicked off. It stays current, frozen, while it is played.",
+                },
+                "generatedAt": {**TIMESTAMP, "description": "When this site build began."},
+                "forecastGeneratedAt": FORECAST_GENERATED_AT,
+                "frozen": FROZEN,
                 "playerCount": INTEGER,
                 "predictor": _nullable(
                     {
@@ -443,6 +545,20 @@ def _schemas() -> dict[str, Any]:
                 "model": _nullable({"type": "object"}),
                 "topFeatures": _nullable({"type": "array", "items": {"type": "object"}}),
                 "recentValidation": _nullable({"type": "array", "items": {"type": "object"}}),
+                "matchdays": {
+                    "type": "array",
+                    "description": "Every matchday of the season with a published "
+                    "forecast, oldest first.",
+                    "items": _obj(
+                        {
+                            "matchday": {**INTEGER, "minimum": 1},
+                            "frozen": FROZEN,
+                            "firstKickoff": FIRST_KICKOFF,
+                            "backfilled": BACKFILLED,
+                            "generatedAt": FORECAST_GENERATED_AT,
+                        }
+                    ),
+                },
                 "endpoints": {
                     **string_map,
                     "description": "Path templates relative to the site root.",
@@ -514,6 +630,76 @@ def _schemas() -> dict[str, Any]:
                 },
                 "endpoints": string_map,
             }
+        ),
+        "AccuracySummary": _accuracy_summary(),
+        "AccuracyScopes": _accuracy_scopes(),
+        "AccuracyPlayer": _accuracy_player(),
+        "MatchdayAccuracy": _obj(
+            {
+                "apiVersion": API_VERSION_FIELD,
+                "seasonId": SEASON_ID,
+                "matchday": {**INTEGER, "minimum": 1},
+                "generatedAt": TIMESTAMP,
+                "forecastGeneratedAt": FORECAST_GENERATED_AT,
+                "firstKickoff": FIRST_KICKOFF,
+                "backfilled": BACKFILLED,
+                "predictor": _nullable(STRING),
+                "summary": _ref("AccuracyScopes"),
+                "byPosition": _obj({label: _ref("AccuracyScopes") for label in POSITIONS.values()}),
+                "byTeam": {
+                    "type": "object",
+                    "additionalProperties": _ref("AccuracyScopes"),
+                    "description": "Keyed by team id, the club in the forecast.",
+                },
+                "count": {**INTEGER, "minimum": 0, "description": "Players in `players`."},
+                "players": {
+                    "type": "array",
+                    "items": _ref("AccuracyPlayer"),
+                    "description": "Every player of the frozen forecast, in its order "
+                    "(best xP first).",
+                },
+            },
+            description="Frozen forecast vs. actual points for one final matchday.",
+        ),
+        "AccuracyIndex": _obj(
+            {
+                "apiVersion": API_VERSION_FIELD,
+                "seasonId": SEASON_ID,
+                "generatedAt": TIMESTAMP,
+                "latestMatchday": _nullable(
+                    {**INTEGER, "description": "Null until a first matchday is final."}
+                ),
+                "summary": {
+                    **_ref("AccuracyScopes"),
+                    "description": "Pooled over every player-matchday of `matchdays`.",
+                },
+                "matchdays": {
+                    "type": "array",
+                    "description": "Every matchday with an accuracy file, oldest first.",
+                    "items": _accuracy_scopes(
+                        {
+                            "matchday": {**INTEGER, "minimum": 1},
+                            "backfilled": BACKFILLED,
+                            "firstKickoff": FIRST_KICKOFF,
+                        }
+                    ),
+                },
+                "players": {
+                    "type": "array",
+                    "description": "Per player over every listed matchday he had a "
+                    "forecast on, played or not. By player id.",
+                    "items": _obj(
+                        {
+                            "playerId": STRING,
+                            "matchdays": {**INTEGER, "minimum": 1},
+                            "mae": _nullable({**NUMBER, "minimum": 0}),
+                            "bias": _nullable(NUMBER),
+                        }
+                    ),
+                },
+                "endpoints": string_map,
+            },
+            description="Forecast accuracy for the season to date.",
         ),
         "LineupEntry": _lineup_entry(),
         "TeamLineup": _team_lineup(),
@@ -603,7 +789,7 @@ def _paths(v: str) -> dict[str, Any]:
         ),
         f"/{v}/matchday/current.json": _get(
             "getCurrentPredictions",
-            "Predictions for the next matchday",
+            "Predictions for the current matchday",
             "MatchdayPredictions",
             "predictions",
         ),
@@ -612,8 +798,9 @@ def _paths(v: str) -> dict[str, Any]:
             "Predictions by matchday number",
             "MatchdayPredictions",
             "predictions",
-            description="Only the matchday currently being predicted is published; "
-            "past predictions are not kept.",
+            description="Every matchday of the season with a stored forecast: the "
+            "current one, and each earlier one as frozen at its first kickoff. See "
+            "`matchdays` in /index.json.",
             params=[MATCHDAY_PARAM],
         ),
         f"/{v}/players/index.json": _get(
@@ -686,7 +873,8 @@ def _paths(v: str) -> dict[str, Any]:
             "One team's expected lineup by matchday number",
             "TeamLineup",
             "lineups",
-            description="Only the matchday currently being predicted is published.",
+            description="Published for the same matchdays as the predictions, and "
+            "frozen with them.",
             params=[MATCHDAY_PARAM, TEAM_PARAM],
         ),
         f"/{v}/events/index.json": _get(
@@ -701,8 +889,23 @@ def _paths(v: str) -> dict[str, Any]:
             "MatchdayEvents",
             "events",
             description="Published once every fixture of the matchday is finished, and "
-            f"refreshed nightly until `final` ({_window_hours()} hours after the last "
+            f"refreshed on every run until `final` ({_window_hours()} hours after the last "
             "kickoff).",
+            params=[MATCHDAY_PARAM],
+        ),
+        f"/{v}/accuracy/index.json": _get(
+            "getAccuracyIndex",
+            "Forecast accuracy for the season to date",
+            "AccuracyIndex",
+            "accuracy",
+        ),
+        f"/{v}/accuracy/matchday/{{matchday}}.json": _get(
+            "getMatchdayAccuracy",
+            "Frozen forecast vs. actual points for one matchday",
+            "MatchdayAccuracy",
+            "accuracy",
+            description="Published once the matchday's forecast is frozen and its events "
+            "are `final`, so the actual points no longer change.",
             params=[MATCHDAY_PARAM],
         ),
     }
@@ -726,8 +929,11 @@ def build_spec(api_version: str, *, base_url: str | None = None) -> dict[str, An
             "version": __version__,
             "summary": "Expected and actual Kickbase points for the Bundesliga.",
             "description": (
-                "Static JSON, rebuilt nightly around 22:30 UTC. Read-only and "
-                "unauthenticated; every operation is a plain GET of a file.\n\n"
+                "Static JSON, rebuilt at about 14:30, 17:30 and 19:30 Europe/Berlin and "
+                "at 22:20 UTC. Read-only and unauthenticated; every operation is a plain "
+                "GET of a file.\n\n"
+                "A matchday's forecast is frozen at the first kickoff of any of its "
+                "matches and stays published; see `frozen` and `firstKickoff`.\n\n"
                 "Kickbase points run roughly -100 to 600 per matchday. Fields are only "
                 f"ever added within `/{api_version}/`; a breaking change moves to a new "
                 "version prefix. Ignore fields you do not know."
@@ -736,7 +942,10 @@ def build_spec(api_version: str, *, base_url: str | None = None) -> dict[str, An
         "servers": servers,
         "tags": [
             {"name": "meta", "description": "API metadata."},
-            {"name": "predictions", "description": "Expected points for the next matchday."},
+            {
+                "name": "predictions",
+                "description": "Expected points per matchday, frozen at its first kickoff.",
+            },
             {"name": "players", "description": "Per-player predictions."},
             {
                 "name": "rankings",
@@ -752,6 +961,11 @@ def build_spec(api_version: str, *, base_url: str | None = None) -> dict[str, An
                 "name": "events",
                 "description": "What every player on the pitch was credited with, per "
                 "finished matchday: count and points per Kickbase event type.",
+            },
+            {
+                "name": "accuracy",
+                "description": "Frozen forecast against actual points, per final matchday "
+                "and for the season to date.",
             },
         ],
         "paths": _paths(api_version),
